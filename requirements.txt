@@ -1,0 +1,2 @@
+# No dependencies — standard library only (Python 3.10+).
+# This file is intentionally empty.
