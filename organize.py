@@ -18,14 +18,22 @@ Usage:
     python organize.py <folder>            # dry-run (default)
     python organize.py <folder> --apply    # actually move files
     python organize.py <folder> --apply --recursive
+    python organize.py <folder> --undo     # reverse the last --apply run
+    python organize.py <folder> --undo --log /path/to/log.json
+
+Every --apply run records its moves in <folder>/.organize-undo.json
+(or the path given with --log). --undo reads that log and moves each
+file back to where it came from.
 """
 
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import shutil
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 
 # Extension -> category. Extensions are matched case-insensitively.
@@ -58,6 +66,11 @@ CATEGORIES: dict[str, set[str]] = {
     },
 }
 FALLBACK_CATEGORY = "other"
+
+# Name of the undo log written into the organized folder after each
+# successful --apply run. It is a dotfile, so the organizer itself
+# never tries to move it.
+DEFAULT_LOG_NAME = ".organize-undo.json"
 
 
 def category_for(path: Path) -> str:
@@ -110,9 +123,18 @@ def collect_files(folder: Path, recursive: bool) -> list[Path]:
             continue
         if entry.resolve() == script_path:
             continue
-        # Skip files already sitting in a category folder (top level, or
-        # any category folder when recursing) so re-runs are idempotent.
-        if entry.parent.name in category_names:
+        # Skip files already sitting in a category folder so re-runs are
+        # idempotent. Only a category folder that is a DIRECT child of the
+        # target folder counts: the check must not look at the target
+        # folder's own name, otherwise organizing a folder literally
+        # called e.g. "docs" or "images" would skip every file in it.
+        # (A nested folder named "docs" deeper down is just a normal
+        # subfolder, and its files are organized as usual.)
+        if (
+            entry.parent != folder
+            and entry.parent.parent == folder
+            and entry.parent.name in category_names
+        ):
             continue
         files.append(entry)
 
@@ -131,6 +153,129 @@ def plan_moves(folder: Path, files: list[Path]) -> list[tuple[Path, Path]]:
         claimed.add(dest)
         moves.append((src, dest))
     return moves
+
+
+def resolve_log_path(folder: Path, log_arg: str | None) -> Path:
+    """Return the undo-log path: --log if given, else <folder>/.organize-undo.json."""
+    if log_arg:
+        return Path(log_arg)
+    return folder / DEFAULT_LOG_NAME
+
+
+def write_undo_log(log_path: Path, moves: list[tuple[Path, Path]]) -> None:
+    """Record successful moves so a later --undo can reverse them.
+
+    Paths are stored absolute, so the log still works if the tool is run
+    from a different working directory. Only moves that actually happened
+    are recorded; failed moves are left out.
+    """
+    entries = [
+        {"from": str(src.resolve()), "to": str(dest.resolve())}
+        for src, dest in moves
+    ]
+    payload = {
+        "created": datetime.now(timezone.utc).isoformat(),
+        "moves": entries,
+    }
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    log_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+
+
+def read_undo_log(log_path: Path) -> list[dict[str, str]]:
+    """Load and validate an undo log. Raises ValueError on bad content."""
+    try:
+        payload = json.loads(log_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ValueError(f"could not read undo log {log_path}: {exc}") from exc
+    moves = payload.get("moves") if isinstance(payload, dict) else None
+    if not isinstance(moves, list):
+        raise ValueError(f"undo log {log_path} is malformed: no 'moves' list")
+    for entry in moves:
+        if (
+            not isinstance(entry, dict)
+            or not isinstance(entry.get("from"), str)
+            or not isinstance(entry.get("to"), str)
+        ):
+            raise ValueError(f"undo log {log_path} is malformed: bad move entry {entry!r}")
+    return moves
+
+
+def do_undo(log_path: Path) -> int:
+    """Reverse the moves recorded in the undo log.
+
+    Each entry is restored in reverse order. An entry is skipped with a
+    warning (never overwritten, never deleted) when the moved file no
+    longer exists at its destination, or when a different file now sits
+    at the original location. Entries that could not be restored stay in
+    the log so a later --undo can retry them; when nothing remains, the
+    log file is removed so a second --undo reports "no log" instead of
+    silently doing nothing.
+    """
+    if not log_path.exists():
+        print(f"error: no undo log found at {log_path}", file=sys.stderr)
+        print("Nothing to undo. Run an --apply organize first.", file=sys.stderr)
+        return 2
+    try:
+        moves = read_undo_log(log_path)
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+
+    if not moves:
+        print(f"Undo log {log_path} is empty — nothing to undo.")
+        log_path.unlink(missing_ok=True)
+        return 0
+
+    restored = 0
+    skipped = 0
+    remaining: list[dict[str, str]] = []
+    for entry in reversed(moves):
+        original = Path(entry["from"])
+        current = Path(entry["to"])
+        if not current.exists():
+            print(
+                f"  warning: skipping {original.name} — "
+                f"no longer at {current} (moved or deleted since)",
+                file=sys.stderr,
+            )
+            skipped += 1
+            continue
+        if original.exists():
+            print(
+                f"  warning: skipping {original.name} — "
+                f"a file already exists at {original}, not overwriting",
+                file=sys.stderr,
+            )
+            skipped += 1
+            remaining.append(entry)
+            continue
+        try:
+            original.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(current), str(original))
+        except OSError as exc:
+            print(f"error: could not restore {current} -> {original}: {exc}", file=sys.stderr)
+            skipped += 1
+            remaining.append(entry)
+            continue
+        print(f"  {current.name}  ->  {original}")
+        restored += 1
+
+    if remaining:
+        # Keep the entries that could not be restored, so a later --undo
+        # can retry them once the blocker is resolved.
+        payload = {
+            "created": datetime.now(timezone.utc).isoformat(),
+            "moves": list(reversed(remaining)),
+        }
+        log_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+        print(
+            f"\n{restored} file(s) restored, {skipped} skipped. "
+            f"{len(remaining)} entr(ies) left in {log_path} — re-run --undo after resolving them."
+        )
+        return 1
+    log_path.unlink(missing_ok=True)
+    print(f"\n{restored} file(s) restored. Undo log removed.")
+    return 0
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -152,6 +297,17 @@ def main(argv: list[str] | None = None) -> int:
         help="actually move files (without this flag, only print the plan)",
     )
     parser.add_argument(
+        "--undo",
+        action="store_true",
+        help="reverse the most recent --apply run, using its undo log",
+    )
+    parser.add_argument(
+        "--log",
+        default=None,
+        metavar="PATH",
+        help="undo-log path to read/write (default: <folder>/.organize-undo.json)",
+    )
+    parser.add_argument(
         "--recursive",
         action="store_true",
         help="also organize files in subfolders (category folders are skipped)",
@@ -162,6 +318,14 @@ def main(argv: list[str] | None = None) -> int:
     if not folder.is_dir():
         print(f"error: not a directory: {folder}", file=sys.stderr)
         return 2
+
+    log_path = resolve_log_path(folder, args.log)
+
+    if args.undo:
+        if args.apply:
+            print("error: --undo and --apply cannot be combined", file=sys.stderr)
+            return 2
+        return do_undo(log_path)
 
     files = collect_files(folder, args.recursive)
     if not files:
@@ -178,6 +342,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     moved = 0
+    successful: list[tuple[Path, Path]] = []
     for src, dest in moves:
         dest.parent.mkdir(parents=True, exist_ok=True)
         try:
@@ -187,6 +352,15 @@ def main(argv: list[str] | None = None) -> int:
             continue
         print(f"  {src.name}  ->  {dest.relative_to(folder)}")
         moved += 1
+        successful.append((src, dest))
+
+    if successful:
+        try:
+            write_undo_log(log_path, successful)
+        except OSError as exc:
+            print(f"warning: could not write undo log {log_path}: {exc}", file=sys.stderr)
+        else:
+            print(f"Undo log written to {log_path}")
 
     print(f"\n{moved} of {len(moves)} file(s) moved.")
     return 0 if moved == len(moves) else 1

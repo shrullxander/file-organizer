@@ -36,6 +36,13 @@ python organize.py /path/to/messy-folder --apply
 
 # Also organize files in subfolders
 python organize.py /path/to/messy-folder --apply --recursive
+
+# Undo the last --apply run (moves every file back where it came from)
+python organize.py /path/to/messy-folder --undo
+
+# Use a custom undo-log location instead of the default
+python organize.py /path/to/messy-folder --apply --log ~/my-undo-log.json
+python organize.py /path/to/messy-folder --undo --log ~/my-undo-log.json
 ```
 
 Example output (dry-run):
@@ -49,6 +56,31 @@ DRY RUN — no files will be moved. Use --apply to move them.
 
 4 file(s) would be moved.
 ```
+
+## Undo
+
+Every `--apply` run records each move (original path → destination path)
+in an undo log, by default `<folder>/.organize-undo.json`. Pass `--log PATH`
+to store the log somewhere else instead. The log is a dotfile, so the
+organizer itself never tries to move it.
+
+`--undo` reads the most recent log and moves every file back to its
+original location:
+
+- **Destination file gone?** If a moved file was deleted or moved again
+  since the sort, that entry is skipped with a warning — there is nothing
+  to restore.
+- **Something now sits at the original location?** The entry is skipped
+  with a warning and the existing file is **never overwritten**. The
+  skipped entry stays in the log, so you can remove the blocker and run
+  `--undo` again to retry it.
+- **Fully restored?** The log file is deleted, so a second `--undo` cleanly
+  reports that there is nothing to undo instead of doing nothing silently.
+- **No log at all?** `--undo` exits with a clear error — run an `--apply`
+  organize first.
+
+Note: `--undo` only reverses the most recent `--apply` run for that folder
+(or that `--log` path). Each new `--apply` overwrites the log.
 
 ## How files are categorized
 
@@ -69,9 +101,10 @@ The category is decided by the file extension (case-insensitive):
 - **Extension-based only.** The tool trusts the filename extension; it does
   not inspect file contents. A `.jpg` that is really a text file still goes
   to `images`.
-- **No undo command.** Moves are plain filesystem moves. If you applied a
-  sort you regret, move the files back by hand (or from a backup). Run the
-  dry-run first and keep backups of anything irreplaceable.
+- **Undo covers the last run only.** `--undo` reverses the most recent
+  `--apply` for that folder. If you organize twice, only the second run
+  can be undone; the first run's log is overwritten. Keep a backup of
+  anything irreplaceable.
 - **No cross-filesystem guarantees.** Moving files between different drives
   falls back to copy-then-delete; on a full disk that can fail partway.
   A failed move is reported and the tool continues with the rest.
