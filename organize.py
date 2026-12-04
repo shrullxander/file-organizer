@@ -18,8 +18,14 @@ Usage:
     python organize.py <folder>            # dry-run (default)
     python organize.py <folder> --apply    # actually move files
     python organize.py <folder> --apply --recursive
+    python organize.py <folder> --apply --by-date
     python organize.py <folder> --undo     # reverse the last --apply run
     python organize.py <folder> --undo --log /path/to/log.json
+
+--by-date sorts by file modification date instead of by type: each file
+goes to <folder>/YYYY/MM/ (year/month of its mtime, local time).
+Category mode is the default. Both modes record the same undo log, so
+--undo reverses a --by-date run exactly like a category run.
 
 Every --apply run records its moves in <folder>/.organize-undo.json
 (or the path given with --log). --undo reads that log and moves each
@@ -82,6 +88,27 @@ def category_for(path: Path) -> str:
     return FALLBACK_CATEGORY
 
 
+def date_parts(path: Path) -> tuple[str, str]:
+    """Return the (year, month) folder names for a file, from its mtime.
+
+    Uses the file's last-modification time in local time, e.g.
+    ("2024", "03") for a file modified in March 2024.
+    """
+    mtime = datetime.fromtimestamp(path.stat().st_mtime)
+    return f"{mtime.year:04d}", f"{mtime.month:02d}"
+
+
+def is_date_folder_name(year: str, month: str) -> bool:
+    """True if (year, month) look like a YYYY/MM date folder pair."""
+    return (
+        len(year) == 4
+        and year.isdigit()
+        and len(month) == 2
+        and month.isdigit()
+        and 1 <= int(month) <= 12
+    )
+
+
 def unique_destination(dest: Path, taken: set[Path] | frozenset[Path] = frozenset()) -> Path:
     """Return a destination path that does not overwrite an existing file.
 
@@ -101,11 +128,13 @@ def unique_destination(dest: Path, taken: set[Path] | frozenset[Path] = frozense
         counter += 1
 
 
-def collect_files(folder: Path, recursive: bool) -> list[Path]:
+def collect_files(folder: Path, recursive: bool, by_date: bool = False) -> list[Path]:
     """Collect the files to organize (top level, or all levels if recursive).
 
-    Skips dotfiles, the script itself, and files already inside a category
-    folder (so re-runs are no-ops for already-sorted files).
+    Skips dotfiles, the script itself, and files already inside a
+    destination folder (so re-runs are no-ops for already-sorted files):
+    in category mode that is a category folder, in --by-date mode a
+    YYYY/MM date folder.
     """
     script_path = Path(__file__).resolve()
     category_names = set(CATEGORIES) | {FALLBACK_CATEGORY}
@@ -123,32 +152,61 @@ def collect_files(folder: Path, recursive: bool) -> list[Path]:
             continue
         if entry.resolve() == script_path:
             continue
-        # Skip files already sitting in a category folder so re-runs are
-        # idempotent. Only a category folder that is a DIRECT child of the
-        # target folder counts: the check must not look at the target
-        # folder's own name, otherwise organizing a folder literally
-        # called e.g. "docs" or "images" would skip every file in it.
-        # (A nested folder named "docs" deeper down is just a normal
-        # subfolder, and its files are organized as usual.)
-        if (
-            entry.parent != folder
-            and entry.parent.parent == folder
-            and entry.parent.name in category_names
-        ):
-            continue
+        # Skip files already sitting in a destination folder so re-runs
+        # are idempotent. Only a destination folder that is a DIRECT child
+        # of the target folder counts: the check must not look at the
+        # target folder's own name, otherwise organizing a folder
+        # literally called e.g. "docs" or "images" would skip every file
+        # in it. (A nested folder named "docs" deeper down is just a
+        # normal subfolder, and its files are organized as usual.)
+        if not by_date:
+            if (
+                entry.parent != folder
+                and entry.parent.parent == folder
+                and entry.parent.name in category_names
+            ):
+                continue
+        else:
+            # In --by-date mode the destination is two levels deep
+            # (YYYY/MM), so a file already there has a month folder as
+            # its parent and a year folder as its grandparent.
+            if (
+                entry.parent.parent.parent == folder
+                and is_date_folder_name(entry.parent.parent.name, entry.parent.name)
+            ):
+                continue
         files.append(entry)
 
     return sorted(files)
 
 
-def plan_moves(folder: Path, files: list[Path]) -> list[tuple[Path, Path]]:
-    """Map each source file to its destination, applying the no-overwrite rule."""
+def plan_moves(
+    folder: Path, files: list[Path], by_date: bool = False
+) -> list[tuple[Path, Path]]:
+    """Map each source file to its destination, applying the no-overwrite rule.
+
+    Category mode (default): <folder>/<category>/<name>.
+    --by-date mode: <folder>/YYYY/MM/<name>, from the file's mtime.
+    Files whose mtime cannot be read are skipped with a warning.
+    """
     moves: list[tuple[Path, Path]] = []
     # Track destinations claimed within this run, so two sources with the
     # same name landing in the same category don't collide with each other.
     claimed: set[Path] = set()
     for src in files:
-        dest_dir = folder / category_for(src)
+        if by_date:
+            try:
+                year, month = date_parts(src)
+            except OSError as exc:
+                print(
+                    f"  warning: skipping {src.name} — "
+                    f"could not read modification time: {exc}",
+                    file=sys.stderr,
+                )
+                continue
+            dest_dir = folder / year / month
+        else:
+            dest_dir = folder / category_for(src)
         dest = unique_destination(dest_dir / src.name, taken=claimed)
         claimed.add(dest)
         moves.append((src, dest))
@@ -282,7 +340,8 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="organize.py",
         description=(
-            "Sort a folder's files into subfolders by type. "
+            "Sort a folder's files into subfolders by type "
+            "(or, with --by-date, by year/month of modification date). "
             "Dry-run by default; use --apply to actually move files."
         ),
     )
@@ -310,7 +369,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--recursive",
         action="store_true",
-        help="also organize files in subfolders (category folders are skipped)",
+        help="also organize files in subfolders (destination folders are skipped)",
+    )
+    parser.add_argument(
+        "--by-date",
+        action="store_true",
+        help="sort by modification date into YYYY/MM folders instead of by type",
     )
     args = parser.parse_args(argv)
 
@@ -327,12 +391,12 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         return do_undo(log_path)
 
-    files = collect_files(folder, args.recursive)
+    files = collect_files(folder, args.recursive, by_date=args.by_date)
     if not files:
         print(f"Nothing to organize in {folder}")
         return 0
 
-    moves = plan_moves(folder, files)
+    moves = plan_moves(folder, files, by_date=args.by_date)
 
     if not args.apply:
         print(f"DRY RUN — no files will be moved. Use --apply to move them.")
@@ -344,8 +408,15 @@ def main(argv: list[str] | None = None) -> int:
     moved = 0
     successful: list[tuple[Path, Path]] = []
     for src, dest in moves:
-        dest.parent.mkdir(parents=True, exist_ok=True)
+        # NOTE: mkdir is inside the try on purpose. A regular file in the
+        # target folder can have exactly the name of a destination folder
+        # (e.g. a file literally called "images"), and then mkdir raises
+        # FileExistsError. That must be a clean per-file error like any
+        # other failed move — not an uncaught traceback that aborts the
+        # run mid-way and leaves the moves already done without an undo
+        # log.
         try:
+            dest.parent.mkdir(parents=True, exist_ok=True)
             shutil.move(str(src), str(dest))
         except OSError as exc:
             print(f"error: could not move {src} -> {dest}: {exc}", file=sys.stderr)

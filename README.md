@@ -2,6 +2,8 @@
 
 A tiny, safe CLI that sorts a folder's files into subfolders by type:
 `images`, `docs`, `audio`, `video`, `archives`, `code`, `other`.
+With `--by-date` it sorts by modification date instead, into
+`YYYY/MM` folders.
 
 Python 3.10+, standard library only — nothing to install.
 
@@ -22,8 +24,14 @@ Other safety guarantees:
 - **Never moves the script itself**, even if you run it from inside the
   folder you're organizing.
 - **Never moves files that are already sorted** — files already inside a
-  category folder are skipped, so re-running the tool is a no-op.
+  category folder (or, in `--by-date` mode, inside a `YYYY/MM` folder)
+  are skipped, so re-running the tool is a no-op.
 - **Files are only moved, never deleted.** Directories are never moved.
+- **A blocked destination is a clean error, not a crash.** If a regular
+  file in the folder happens to have exactly the name of a destination
+  folder (e.g. a file literally called `images`), the files that would
+  go there are reported as failed moves and the run continues with the
+  rest; the moves that did succeed are still recorded in the undo log.
 
 ## Usage
 
@@ -36,6 +44,9 @@ python organize.py /path/to/messy-folder --apply
 
 # Also organize files in subfolders
 python organize.py /path/to/messy-folder --apply --recursive
+
+# Sort by modification date instead of by type (YYYY/MM folders)
+python organize.py /path/to/messy-folder --apply --by-date
 
 # Undo the last --apply run (moves every file back where it came from)
 python organize.py /path/to/messy-folder --undo
@@ -56,6 +67,27 @@ DRY RUN — no files will be moved. Use --apply to move them.
 
 4 file(s) would be moved.
 ```
+
+## Sort by date (`--by-date`)
+
+With `--by-date`, files are grouped by modification date instead of by
+type: each file goes to `<folder>/YYYY/MM/` — year and zero-padded month
+of its last-modification time, in local time. The extension is ignored,
+so a `.jpg` from March 2024 and a `.pdf` from March 2024 land together
+in `2024/03/`.
+
+```bash
+python organize.py /path/to/messy-folder --apply --by-date
+python organize.py /path/to/messy-folder --apply --by-date --recursive
+```
+
+Everything else works the same as category mode: dry-run is still the
+default, name collisions still get a numeric suffix, and every `--apply`
+run writes the same `.organize-undo.json` log — so `--undo` reverses a
+`--by-date` run exactly like a category run. Re-running `--by-date` is a
+no-op for files already in their `YYYY/MM` folder, and switching modes
+re-sorts: files left in category folders by an earlier category run are
+picked up by a `--by-date` run, and vice versa.
 
 ## Undo
 
@@ -113,9 +145,12 @@ The category is decided by the file extension (case-insensitive):
   whether they are duplicates.
 - **Symlinks are followed, not preserved.** A symlink to a file is treated
   as a file and moved as a regular file.
-- **No metadata is used.** Creation date, size, and content play no role;
-  sorting is by type only.
-- **Recursive mode skips category folders**, but a file already inside a
+- **No metadata is used in category mode.** Creation date, size, and
+  content play no role; sorting is by type only. (`--by-date` is the
+  exception: it sorts by last-modification time, local time, and ignores
+  the extension. A file whose mtime cannot be read is skipped with a
+  warning.)
+- **Recursive mode skips destination folders**, but a file already inside a
   non-category subfolder is moved up into the top-level category folder —
   its original subfolder is left behind (empty subfolders are not removed).
 
