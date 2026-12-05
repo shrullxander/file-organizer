@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """Tests for organize.py — run with:  python3 -m unittest test_organize -v
 
-Covers the --by-date mode, the category-mode regression, undo, and the
+Covers the --by-date mode, the category-mode regression, undo, the
 blocked-destination-folder bug (a regular file named e.g. "images" must
-not crash the run with a traceback).
+not crash the run with a traceback), the --only-images / --only-docs
+filters, and the nested-destination-folder bug (a recursive re-run must
+leave files nested inside a destination folder alone).
 """
 
 from __future__ import annotations
@@ -199,6 +201,188 @@ class OrganizeTestCase(unittest.TestCase):
         code, _, _ = self.run_main(self.folder, "--undo")
         self.assertEqual(code, 0)
         self.assertEqual(self.tree(), {"aaa.jpg", "docs", "bbb.pdf"})
+
+    # -- --only-images / --only-docs filters ------------------------------
+
+    def test_only_images_moves_only_images(self) -> None:
+        self.make_file("photo.jpg")
+        self.make_file("report.pdf")
+        self.make_file("song.mp3")
+        self.make_file("notes.txt")
+        code, out, _ = self.run_main(self.folder, "--apply", "--only-images")
+        self.assertEqual(code, 0, out)
+        self.assertIn("Filter: only images", out)
+        self.assertEqual(
+            self.tree(),
+            {"images/photo.jpg", "report.pdf", "song.mp3", "notes.txt",
+             ".organize-undo.json"},
+        )
+        log = json.loads((self.folder / ".organize-undo.json").read_text())
+        self.assertEqual(len(log["moves"]), 1)
+
+    def test_only_docs_moves_only_docs(self) -> None:
+        self.make_file("photo.jpg")
+        self.make_file("report.pdf")
+        self.make_file("notes.txt")
+        self.make_file("data.csv")
+        self.make_file("song.mp3")
+        code, _, _ = self.run_main(self.folder, "--apply", "--only-docs")
+        self.assertEqual(code, 0)
+        self.assertEqual(
+            self.tree(),
+            {
+                "photo.jpg",
+                "docs/report.pdf",
+                "docs/notes.txt",
+                "docs/data.csv",
+                "song.mp3",
+                ".organize-undo.json",
+            },
+        )
+
+    def test_only_images_and_docs_is_union(self) -> None:
+        self.make_file("photo.jpg")
+        self.make_file("report.pdf")
+        self.make_file("song.mp3")
+        self.make_file("weird.xyz")
+        code, out, _ = self.run_main(
+            self.folder, "--apply", "--only-images", "--only-docs"
+        )
+        self.assertEqual(code, 0, out)
+        self.assertIn("Filter: only images and docs", out)
+        self.assertEqual(
+            self.tree(),
+            {
+                "images/photo.jpg",
+                "docs/report.pdf",
+                "song.mp3",
+                "weird.xyz",
+                ".organize-undo.json",
+            },
+        )
+
+    def test_only_images_dry_run_lists_only_images(self) -> None:
+        self.make_file("photo.jpg")
+        self.make_file("report.pdf")
+        code, out, _ = self.run_main(self.folder, "--only-images")
+        self.assertEqual(code, 0, out)
+        self.assertIn("photo.jpg", out)
+        self.assertNotIn("report.pdf", out)
+        self.assertIn("1 file(s) would be moved", out)
+        self.assertEqual(self.tree(), {"photo.jpg", "report.pdf"})
+
+    def test_only_images_matches_uppercase_extension(self) -> None:
+        self.make_file("PHOTO.JPG")
+        self.make_file("REPORT.PDF")
+        code, _, _ = self.run_main(self.folder, "--apply", "--only-images")
+        self.assertEqual(code, 0)
+        self.assertEqual(
+            self.tree(), {"images/PHOTO.JPG", "REPORT.PDF", ".organize-undo.json"}
+        )
+
+    def test_only_images_with_by_date(self) -> None:
+        img = self.make_file("photo.jpg")
+        set_mtime(img, 2024, 3)
+        doc = self.make_file("report.pdf")
+        set_mtime(doc, 2024, 3)
+        code, _, _ = self.run_main(
+            self.folder, "--apply", "--by-date", "--only-images"
+        )
+        self.assertEqual(code, 0)
+        # Only the image is sorted (by date); the doc stays put.
+        self.assertEqual(
+            self.tree(), {"2024/03/photo.jpg", "report.pdf", ".organize-undo.json"}
+        )
+
+    def test_only_images_recursive(self) -> None:
+        self.make_file("sub/photo.jpg")
+        self.make_file("sub/report.pdf")
+        code, _, _ = self.run_main(
+            self.folder, "--apply", "--recursive", "--only-images"
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(
+            self.tree(),
+            {"images/photo.jpg", "sub/report.pdf", ".organize-undo.json"},
+        )
+
+    def test_only_images_undo_restores(self) -> None:
+        self.make_file("photo.jpg")
+        self.make_file("report.pdf")
+        self.run_main(self.folder, "--apply", "--only-images")
+        code, _, _ = self.run_main(self.folder, "--undo")
+        self.assertEqual(code, 0)
+        self.assertEqual(self.tree(), {"photo.jpg", "report.pdf"})
+
+    def test_only_images_nothing_matching_is_noop(self) -> None:
+        self.make_file("report.pdf")
+        self.make_file("song.mp3")
+        code, out, _ = self.run_main(self.folder, "--apply", "--only-images")
+        self.assertEqual(code, 0, out)
+        self.assertIn("Nothing to organize", out)
+        self.assertEqual(self.tree(), {"report.pdf", "song.mp3"})
+        self.assertFalse((self.folder / ".organize-undo.json").exists())
+
+    # -- nested destination folders (bug fix) ------------------------------
+    #
+    # A recursive re-run must be a no-op for files already inside a
+    # destination folder — even when they sit in a subfolder of it
+    # (images/sub/photo.jpg, 2024/03/sub/photo.jpg). Before the fix the
+    # skip only looked at the file's immediate parent, so such files
+    # were flattened back to the destination folder's top level
+    # (renaming on collision) instead of being left alone.
+
+    def test_recursive_nested_file_in_category_folder_is_skipped(self) -> None:
+        self.make_file("images/sub/nested.jpg")
+        self.make_file("images/top.jpg")
+        self.make_file("loose.jpg")
+        code, out, _ = self.run_main(self.folder, "--apply", "--recursive")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(
+            self.tree(),
+            {
+                "images/sub/nested.jpg",
+                "images/top.jpg",
+                "images/loose.jpg",
+                ".organize-undo.json",
+            },
+        )
+        # A second recursive run is a full no-op now.
+        code, out, _ = self.run_main(self.folder, "--apply", "--recursive")
+        self.assertEqual(code, 0, out)
+        self.assertIn("Nothing to organize", out)
+
+    def test_by_date_recursive_nested_file_in_date_folder_is_skipped(self) -> None:
+        nested = self.make_file("2024/03/sub/nested.jpg")
+        set_mtime(nested, 2024, 3)
+        top = self.make_file("2024/03/top.jpg")
+        set_mtime(top, 2024, 3)
+        loose = self.make_file("loose.jpg")
+        set_mtime(loose, 2024, 3)
+        code, out, _ = self.run_main(
+            self.folder, "--apply", "--by-date", "--recursive"
+        )
+        self.assertEqual(code, 0, out)
+        self.assertEqual(
+            self.tree(),
+            {
+                "2024/03/sub/nested.jpg",
+                "2024/03/top.jpg",
+                "2024/03/loose.jpg",
+                ".organize-undo.json",
+            },
+        )
+
+    def test_recursive_nested_non_category_subfolder_still_organized(self) -> None:
+        # Guard against over-skipping: a folder literally named "images"
+        # deeper down (sub/images/...) is NOT a destination folder —
+        # its files are still moved up into the top-level images/.
+        self.make_file("sub/images/photo.jpg")
+        code, _, _ = self.run_main(self.folder, "--apply", "--recursive")
+        self.assertEqual(code, 0)
+        self.assertEqual(
+            self.tree(), {"images/photo.jpg", ".organize-undo.json"}
+        )
 
 
 if __name__ == "__main__":

@@ -25,7 +25,10 @@ Other safety guarantees:
   folder you're organizing.
 - **Never moves files that are already sorted** — files already inside a
   category folder (or, in `--by-date` mode, inside a `YYYY/MM` folder)
-  are skipped, so re-running the tool is a no-op.
+  are skipped, so re-running the tool is a no-op. With `--recursive`
+  this holds for files nested deeper inside a destination folder too
+  (`images/sub/photo.jpg` stays put); only files in ordinary subfolders
+  are moved up.
 - **Files are only moved, never deleted.** Directories are never moved.
 - **A blocked destination is a clean error, not a crash.** If a regular
   file in the folder happens to have exactly the name of a destination
@@ -47,6 +50,15 @@ python organize.py /path/to/messy-folder --apply --recursive
 
 # Sort by modification date instead of by type (YYYY/MM folders)
 python organize.py /path/to/messy-folder --apply --by-date
+
+# Only organize image files (pdfs, mp3s, ... are left alone)
+python organize.py /path/to/messy-folder --apply --only-images
+
+# Only organize documents
+python organize.py /path/to/messy-folder --apply --only-docs
+
+# Both flags: organize images OR docs, leave everything else alone
+python organize.py /path/to/messy-folder --apply --only-images --only-docs
 
 # Undo the last --apply run (moves every file back where it came from)
 python organize.py /path/to/messy-folder --undo
@@ -88,6 +100,37 @@ run writes the same `.organize-undo.json` log — so `--undo` reverses a
 no-op for files already in their `YYYY/MM` folder, and switching modes
 re-sorts: files left in category folders by an earlier category run are
 picked up by a `--by-date` run, and vice versa.
+
+## Filter by kind (`--only-images` / `--only-docs`)
+
+Sometimes only one kind of file is the mess. `--only-images` organizes
+only image files and `--only-docs` only documents; every other file is
+left exactly where it is. The filter uses the same extension sets as the
+category table below, so `--only-images` admits precisely the files that
+would land in `images/` (jpg, jpeg, png, gif, bmp, webp, svg, tif, tiff,
+heic, ico, raw) and `--only-docs` precisely the files that would land in
+`docs/` (pdf, doc, docx, txt, md, rtf, odt, xls, xlsx, csv, ppt, pptx,
+odp, ods, epub, pages, numbers, key). Matching is case-insensitive, so
+`PHOTO.JPG` counts as an image.
+
+How the flags compose with the other options:
+
+- **Both flags together** mean images **OR** docs — the union of the two
+  sets, not the intersection (which would be empty).
+- **`--by-date`**: the filter decides *which* files are organized, the
+  date decides *where* they go — e.g. `--apply --by-date --only-images`
+  sorts only the images into `YYYY/MM` folders by mtime.
+- **`--recursive`**: filtering applies at every level, not just the top.
+- **Dry-run (default)**: the plan lists only the matching files.
+- **`--undo`**: the filter is ignored — undo reverses whatever the logged
+  `--apply` run actually moved, and a filtered run's log only ever held
+  the filtered moves, so there is nothing extra to undo.
+
+```bash
+python organize.py /path/to/messy-folder --apply --only-images
+python organize.py /path/to/messy-folder --apply --by-date --only-docs
+python organize.py /path/to/messy-folder --only-images --only-docs
+```
 
 ## Undo
 

@@ -21,6 +21,19 @@ Usage:
     python organize.py <folder> --apply --by-date
     python organize.py <folder> --undo     # reverse the last --apply run
     python organize.py <folder> --undo --log /path/to/log.json
+    python organize.py <folder> --apply --only-images   # only image files
+    python organize.py <folder> --apply --only-docs     # only documents
+    python organize.py <folder> --apply --only-images --only-docs  # images OR docs
+
+--only-images / --only-docs filter which files are organized at all: only
+files whose extension is in the images/docs category set are collected,
+everything else is left exactly where it is. The filter composes with
+--by-date (filtered files are sorted into YYYY/MM by mtime), --recursive
+(filtering applies at every level) and --dry-run (the plan lists only
+matching files). Passing both flags allows the union: images OR docs.
+With --undo the filter is ignored — undo reverses whatever the logged
+--apply run actually moved, and a filtered run's log only holds the
+filtered moves anyway.
 
 --by-date sorts by file modification date instead of by type: each file
 goes to <folder>/YYYY/MM/ (year/month of its mtime, local time).
@@ -128,13 +141,34 @@ def unique_destination(dest: Path, taken: set[Path] | frozenset[Path] = frozense
         counter += 1
 
 
-def collect_files(folder: Path, recursive: bool, by_date: bool = False) -> list[Path]:
+def allowed_extensions(only_images: bool, only_docs: bool) -> frozenset[str] | None:
+    """Return the extension set a --only-* filter allows, or None for no filter.
+
+    The sets are exactly CATEGORIES["images"] / CATEGORIES["docs"], so a
+    filter admits precisely the files the category sort would put in that
+    folder. Both flags together allow the union (images OR docs).
+    """
+    allowed: set[str] = set()
+    if only_images:
+        allowed |= CATEGORIES["images"]
+    if only_docs:
+        allowed |= CATEGORIES["docs"]
+    return frozenset(allowed) if allowed else None
+
+
+def collect_files(
+    folder: Path,
+    recursive: bool,
+    by_date: bool = False,
+    only_extensions: frozenset[str] | None = None,
+) -> list[Path]:
     """Collect the files to organize (top level, or all levels if recursive).
 
-    Skips dotfiles, the script itself, and files already inside a
-    destination folder (so re-runs are no-ops for already-sorted files):
-    in category mode that is a category folder, in --by-date mode a
-    YYYY/MM date folder.
+    Skips dotfiles, the script itself, files whose extension is not in
+    ``only_extensions`` (when a --only-* filter is active), and files
+    already inside a destination folder (so re-runs are no-ops for
+    already-sorted files): in category mode that is a category folder,
+    in --by-date mode a YYYY/MM date folder.
     """
     script_path = Path(__file__).resolve()
     category_names = set(CATEGORIES) | {FALLBACK_CATEGORY}
@@ -152,27 +186,33 @@ def collect_files(folder: Path, recursive: bool, by_date: bool = False) -> list[
             continue
         if entry.resolve() == script_path:
             continue
+        if only_extensions is not None and entry.suffix.lower() not in only_extensions:
+            continue
         # Skip files already sitting in a destination folder so re-runs
-        # are idempotent. Only a destination folder that is a DIRECT child
-        # of the target folder counts: the check must not look at the
-        # target folder's own name, otherwise organizing a folder
-        # literally called e.g. "docs" or "images" would skip every file
-        # in it. (A nested folder named "docs" deeper down is just a
-        # normal subfolder, and its files are organized as usual.)
+        # are idempotent. A destination folder is a DIRECT child of the
+        # target folder, but the file itself may sit deeper inside it
+        # (e.g. images/sub/photo.jpg, or 2024/03/sub/photo.jpg), so check
+        # the leading components of the path relative to the target
+        # folder — not just the file's immediate parent. (Checking only
+        # the immediate parent was a bug: a recursive re-run flattened
+        # files nested inside a destination folder back to its top
+        # level, renaming on collision, instead of leaving them alone.)
+        # The check never looks at the target folder's own name, so
+        # organizing a folder literally called e.g. "docs" or "images"
+        # still works. A nested folder named "docs" deeper down
+        # (sub/docs/x.jpg) is just a normal subfolder, and its files
+        # are organized as usual.
+        rel_parts = entry.relative_to(folder).parts
         if not by_date:
-            if (
-                entry.parent != folder
-                and entry.parent.parent == folder
-                and entry.parent.name in category_names
-            ):
+            if len(rel_parts) >= 2 and rel_parts[0] in category_names:
                 continue
         else:
             # In --by-date mode the destination is two levels deep
-            # (YYYY/MM), so a file already there has a month folder as
-            # its parent and a year folder as its grandparent.
+            # (YYYY/MM), so a file already there has a year folder as
+            # its first component and a month folder as its second.
             if (
-                entry.parent.parent.parent == folder
-                and is_date_folder_name(entry.parent.parent.name, entry.parent.name)
+                len(rel_parts) >= 3
+                and is_date_folder_name(rel_parts[0], rel_parts[1])
             ):
                 continue
         files.append(entry)
@@ -376,6 +416,16 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="sort by modification date into YYYY/MM folders instead of by type",
     )
+    parser.add_argument(
+        "--only-images",
+        action="store_true",
+        help="only organize image files (jpg, png, ...); everything else is left alone",
+    )
+    parser.add_argument(
+        "--only-docs",
+        action="store_true",
+        help="only organize document files (pdf, txt, ...); everything else is left alone",
+    )
     args = parser.parse_args(argv)
 
     folder = args.folder
@@ -389,12 +439,26 @@ def main(argv: list[str] | None = None) -> int:
         if args.apply:
             print("error: --undo and --apply cannot be combined", file=sys.stderr)
             return 2
+        # --only-images / --only-docs are ignored with --undo: undo
+        # reverses whatever the log records, and a filtered run's log
+        # only ever held the filtered moves.
         return do_undo(log_path)
 
-    files = collect_files(folder, args.recursive, by_date=args.by_date)
+    only_extensions = allowed_extensions(args.only_images, args.only_docs)
+    files = collect_files(
+        folder, args.recursive, by_date=args.by_date, only_extensions=only_extensions
+    )
     if not files:
         print(f"Nothing to organize in {folder}")
         return 0
+
+    if only_extensions is not None:
+        kinds = " and ".join(
+            name
+            for name, flag in (("images", args.only_images), ("docs", args.only_docs))
+            if flag
+        )
+        print(f"Filter: only {kinds} files will be organized.")
 
     moves = plan_moves(folder, files, by_date=args.by_date)
 
