@@ -7,8 +7,13 @@ SAFETY FIRST
   moves it *would* make and moves nothing.
 * Real moves happen only with an explicit --apply flag.
 * Never overwrites: if the destination filename already exists, the file
-  is renamed with a numeric suffix (e.g. photo-1.jpg, photo-2.jpg).
+  is renamed with a numeric suffix (e.g. photo-1.jpg, photo-2.jpg), and
+  the run ends with a "Renamed to avoid overwriting" report listing every
+  file that was renamed (dry-run shows it too).
 * Never moves dotfiles (names starting with ".") or the script itself.
+* Never moves symlinks: a symlink is left exactly where it is, because
+  moving it into a subfolder can break a relative target (the linked
+  file itself is organized normally). Skipped symlinks are reported.
 * Never moves a file that is already inside one of the category folders.
 * Files are only moved, never deleted. Directories are never moved.
 
@@ -164,15 +169,19 @@ def collect_files(
 ) -> list[Path]:
     """Collect the files to organize (top level, or all levels if recursive).
 
-    Skips dotfiles, the script itself, files whose extension is not in
+    Skips dotfiles, the script itself, symlinks (moving one into a
+    subfolder can break a relative target — the linked file itself is
+    still organized normally), files whose extension is not in
     ``only_extensions`` (when a --only-* filter is active), and files
     already inside a destination folder (so re-runs are no-ops for
     already-sorted files): in category mode that is a category folder,
-    in --by-date mode a YYYY/MM date folder.
+    in --by-date mode a YYYY/MM date folder. Skipped symlinks are
+    reported once, on stderr.
     """
     script_path = Path(__file__).resolve()
     category_names = set(CATEGORIES) | {FALLBACK_CATEGORY}
     files: list[Path] = []
+    skipped_symlinks = 0
 
     if recursive:
         iterator = folder.rglob("*")
@@ -180,6 +189,14 @@ def collect_files(
         iterator = folder.iterdir()
 
     for entry in iterator:
+        if entry.is_symlink():
+            # A symlink is never moved, even when it points at a regular
+            # file: moving it into a category folder breaks a relative
+            # target (e.g. link.jpg -> target.txt, where target.txt is
+            # itself moved to docs/). The target file is organized as
+            # usual when it is collected in its own right.
+            skipped_symlinks += 1
+            continue
         if not entry.is_file():
             continue
         if entry.name.startswith("."):
@@ -217,7 +234,33 @@ def collect_files(
                 continue
         files.append(entry)
 
+    if skipped_symlinks:
+        print(
+            f"  note: skipped {skipped_symlinks} symlink(s) — symlinks are "
+            f"never moved (moving one can break a relative target)",
+            file=sys.stderr,
+        )
+
     return sorted(files)
+
+
+def renamed_moves(moves: list[tuple[Path, Path]]) -> list[tuple[Path, Path]]:
+    """The moves in ``moves`` whose destination name differs from the source.
+
+    That happens exactly when the no-overwrite rule renamed a file
+    (photo.jpg -> photo-1.jpg) because a file with the same name already
+    sat in the destination folder.
+    """
+    return [(src, dest) for src, dest in moves if dest.name != src.name]
+
+
+def print_rename_report(renamed: list[tuple[Path, Path]], folder: Path) -> None:
+    """Print the duplicate-name report: which files were renamed and why."""
+    if not renamed:
+        return
+    print(f"\nRenamed to avoid overwriting ({len(renamed)}):")
+    for src, dest in renamed:
+        print(f"  {src.name}  ->  {dest.relative_to(folder)}")
 
 
 def plan_moves(
@@ -467,6 +510,7 @@ def main(argv: list[str] | None = None) -> int:
         for src, dest in moves:
             print(f"  {src.name}  ->  {dest.relative_to(folder)}")
         print(f"\n{len(moves)} file(s) would be moved.")
+        print_rename_report(renamed_moves(moves), folder)
         return 0
 
     moved = 0
@@ -498,6 +542,7 @@ def main(argv: list[str] | None = None) -> int:
             print(f"Undo log written to {log_path}")
 
     print(f"\n{moved} of {len(moves)} file(s) moved.")
+    print_rename_report(renamed_moves(successful), folder)
     return 0 if moved == len(moves) else 1
 
 

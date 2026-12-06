@@ -21,6 +21,7 @@ Other safety guarantees:
   destination folder, the incoming file is renamed with a numeric suffix
   (`photo.jpg` → `photo-1.jpg` → `photo-2.jpg`).
 - **Never moves dotfiles** (files whose name starts with `.`).
+- **Never moves symlinks** (see below).
 - **Never moves the script itself**, even if you run it from inside the
   folder you're organizing.
 - **Never moves files that are already sorted** — files already inside a
@@ -132,7 +133,23 @@ python organize.py /path/to/messy-folder --apply --by-date --only-docs
 python organize.py /path/to/messy-folder --only-images --only-docs
 ```
 
-## Undo
+## Duplicate names
+
+If the destination folder already holds a file with the same name, the
+incoming file is renamed with a numeric suffix (`photo.jpg` →
+`photo-1.jpg`) instead of overwriting — and the run ends with a
+dedicated report so you can see exactly what was renamed:
+
+```
+2 of 2 file(s) moved.
+
+Renamed to avoid overwriting (1):
+  photo.jpg  ->  images/photo-1.jpg
+```
+
+The same report appears in a dry-run, so you can spot the collisions
+before applying. When nothing had to be renamed, no report section is
+printed.
 
 Every `--apply` run records each move (original path → destination path)
 in an undo log, by default `<folder>/.organize-undo.json`. Pass `--log PATH`
@@ -186,8 +203,11 @@ The category is decided by the file extension (case-insensitive):
 - **Name collisions rename, they don't merge.** Two different files called
   `photo.jpg` end up as `photo.jpg` and `photo-1.jpg` — the tool cannot tell
   whether they are duplicates.
-- **Symlinks are followed, not preserved.** A symlink to a file is treated
-  as a file and moved as a regular file.
+- **Symlinks are never moved.** A symlink is left exactly where it is
+  — moving one into a subfolder can break a relative target — and the
+  target file itself is organized normally. Skipped symlinks are
+  reported. A relative symlink whose target is organized will dangle;
+  the link stays visible at the top level so you can see and fix it.
 - **No metadata is used in category mode.** Creation date, size, and
   content play no role; sorting is by type only. (`--by-date` is the
   exception: it sorts by last-modification time, local time, and ignores

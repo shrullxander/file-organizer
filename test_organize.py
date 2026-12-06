@@ -4,8 +4,10 @@
 Covers the --by-date mode, the category-mode regression, undo, the
 blocked-destination-folder bug (a regular file named e.g. "images" must
 not crash the run with a traceback), the --only-images / --only-docs
-filters, and the nested-destination-folder bug (a recursive re-run must
-leave files nested inside a destination folder alone).
+filters, the nested-destination-folder bug (a recursive re-run must
+leave files nested inside a destination folder alone), the
+duplicate-name handling report, and the symlink bug (symlinks are
+never moved — moving one into a subfolder breaks a relative target).
 """
 
 from __future__ import annotations
@@ -383,6 +385,83 @@ class OrganizeTestCase(unittest.TestCase):
         self.assertEqual(
             self.tree(), {"images/photo.jpg", ".organize-undo.json"}
         )
+
+    # -- duplicate-name handling report -----------------------------------
+    #
+    # When the destination already holds a file with the same name, the
+    # incoming file is renamed (photo.jpg -> photo-1.jpg) and the run
+    # ends with a dedicated report section naming every renamed file.
+
+    def test_rename_report_in_dry_run(self) -> None:
+        self.make_file("images/photo.jpg", "existing")
+        self.make_file("photo.jpg", "incoming")
+        code, out, _ = self.run_main(self.folder)
+        self.assertEqual(code, 0, out)
+        self.assertIn("images/photo-1.jpg", out)
+        self.assertIn("Renamed to avoid overwriting (1):", out)
+        self.assertIn("photo.jpg  ->  images/photo-1.jpg", out)
+        self.assertEqual(self.tree(), {"images/photo.jpg", "photo.jpg"})
+
+    def test_rename_report_after_apply(self) -> None:
+        self.make_file("images/photo.jpg", "existing")
+        self.make_file("photo.jpg", "incoming")
+        self.make_file("report.pdf")
+        code, out, _ = self.run_main(self.folder, "--apply")
+        self.assertEqual(code, 0, out)
+        self.assertIn("Renamed to avoid overwriting (1):", out)
+        self.assertIn("photo.jpg  ->  images/photo-1.jpg", out)
+        self.assertEqual(
+            self.tree(),
+            {
+                "images/photo.jpg",
+                "images/photo-1.jpg",
+                "docs/report.pdf",
+                ".organize-undo.json",
+            },
+        )
+
+    def test_no_rename_no_report_section(self) -> None:
+        self.make_file("photo.jpg")
+        code, out, _ = self.run_main(self.folder, "--apply")
+        self.assertEqual(code, 0, out)
+        self.assertNotIn("Renamed to avoid overwriting", out)
+
+    # -- symlinks are never moved (bug fix) ---------------------------------
+    #
+    # Moving a relative symlink into a category folder breaks its target
+    # (link.jpg -> target.txt, while target.txt itself is moved to
+    # docs/), so symlinks are skipped entirely and reported.
+
+    def test_symlinks_are_never_moved(self) -> None:
+        self.make_file("target.txt", "real content")
+        os.symlink("target.txt", self.folder / "link.jpg")
+        os.symlink("/etc/hostname", self.folder / "abs.jpg")
+        code, out, err = self.run_main(self.folder, "--apply")
+        self.assertEqual(code, 0, out + err)
+        self.assertIn("skipped 2 symlink(s)", err)
+        # Both links stay exactly where they were — neither is moved into
+        # a category folder, and neither appears in the undo log.
+        self.assertTrue(os.path.islink(self.folder / "link.jpg"))
+        self.assertTrue(os.path.islink(self.folder / "abs.jpg"))
+        # The target file itself is organized normally; the absolute
+        # link still resolves, the relative one dangles (its target
+        # moved to docs/) but stays visible at the top level.
+        self.assertEqual(
+            self.tree(),
+            {"docs/target.txt", "abs.jpg", ".organize-undo.json"},
+        )
+        self.assertTrue(os.path.lexists(self.folder / "link.jpg"))
+        log = json.loads((self.folder / ".organize-undo.json").read_text())
+        self.assertEqual(len(log["moves"]), 1)  # only target.txt moved
+
+    def test_symlink_dry_run_reports_skip(self) -> None:
+        self.make_file("target.txt")
+        os.symlink("target.txt", self.folder / "link.jpg")
+        code, out, err = self.run_main(self.folder)
+        self.assertEqual(code, 0, out + err)
+        self.assertIn("skipped 1 symlink(s)", err)
+        self.assertIn("target.txt  ->  docs/target.txt", out)
+        self.assertNotIn("link.jpg  ->", out)
 
 
 if __name__ == "__main__":
