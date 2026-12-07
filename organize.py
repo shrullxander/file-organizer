@@ -29,6 +29,14 @@ Usage:
     python organize.py <folder> --apply --only-images   # only image files
     python organize.py <folder> --apply --only-docs     # only documents
     python organize.py <folder> --apply --only-images --only-docs  # images OR docs
+    python organize.py <folder> --apply --exclude "*.tmp" --exclude "backup*"
+
+--exclude PATTERN (repeatable) leaves matching files exactly where they
+are: a pattern is matched case-insensitively against the file's name
+(*.tmp, backup*) and against its path relative to the folder, so
+sub/*.jpg excludes only the jpgs under sub/. It composes with --only-*,
+--by-date, --recursive and dry-run; with --undo it is ignored, like the
+--only-* filters, because undo reverses whatever the log records.
 
 --only-images / --only-docs filter which files are organized at all: only
 files whose extension is in the images/docs category set are collected,
@@ -53,6 +61,7 @@ file back to where it came from.
 from __future__ import annotations
 
 import argparse
+import fnmatch
 import json
 import os
 import shutil
@@ -161,22 +170,40 @@ def allowed_extensions(only_images: bool, only_docs: bool) -> frozenset[str] | N
     return frozenset(allowed) if allowed else None
 
 
+def matches_exclude(path: Path, folder: Path, patterns: list[str]) -> bool:
+    """True if ``path`` matches any --exclude glob pattern.
+
+    A pattern is matched case-insensitively (like the extension matching
+    elsewhere in this tool) against the file's name (``*.tmp``,
+    ``backup*``) and against its path relative to the folder, in posix
+    form (``sub/*.jpg`` excludes only the jpgs under ``sub/``).
+    """
+    name = path.name.lower()
+    rel = path.relative_to(folder).as_posix().lower()
+    return any(
+        fnmatch.fnmatchcase(name, pattern.lower())
+        or fnmatch.fnmatchcase(rel, pattern.lower())
+        for pattern in patterns
+    )
+
+
 def collect_files(
     folder: Path,
     recursive: bool,
     by_date: bool = False,
     only_extensions: frozenset[str] | None = None,
+    exclude_patterns: list[str] | None = None,
 ) -> list[Path]:
     """Collect the files to organize (top level, or all levels if recursive).
 
     Skips dotfiles, the script itself, symlinks (moving one into a
     subfolder can break a relative target — the linked file itself is
     still organized normally), files whose extension is not in
-    ``only_extensions`` (when a --only-* filter is active), and files
-    already inside a destination folder (so re-runs are no-ops for
-    already-sorted files): in category mode that is a category folder,
-    in --by-date mode a YYYY/MM date folder. Skipped symlinks are
-    reported once, on stderr.
+    ``only_extensions`` (when a --only-* filter is active), files
+    matching an --exclude glob pattern, and files already inside a
+    destination folder (so re-runs are no-ops for already-sorted files):
+    in category mode that is a category folder, in --by-date mode a
+    YYYY/MM date folder. Skipped symlinks are reported once, on stderr.
     """
     script_path = Path(__file__).resolve()
     category_names = set(CATEGORIES) | {FALLBACK_CATEGORY}
@@ -204,6 +231,8 @@ def collect_files(
         if entry.resolve() == script_path:
             continue
         if only_extensions is not None and entry.suffix.lower() not in only_extensions:
+            continue
+        if exclude_patterns and matches_exclude(entry, folder, exclude_patterns):
             continue
         # Skip files already sitting in a destination folder so re-runs
         # are idempotent. A destination folder is a DIRECT child of the
@@ -270,7 +299,11 @@ def plan_moves(
 
     Category mode (default): <folder>/<category>/<name>.
     --by-date mode: <folder>/YYYY/MM/<name>, from the file's mtime.
-    Files whose mtime cannot be read are skipped with a warning.
+    Files whose mtime cannot be read are skipped with a warning. That
+    includes timestamps datetime cannot represent at all (e.g. an
+    out-of-range mtime from a bad clock or a copied filesystem, which
+    raises ValueError/OverflowError from fromtimestamp, not OSError):
+    one weird timestamp must not abort the whole run with a traceback.
     """
     moves: list[tuple[Path, Path]] = []
     # Track destinations claimed within this run, so two sources with the
@@ -280,7 +313,7 @@ def plan_moves(
         if by_date:
             try:
                 year, month = date_parts(src)
-            except OSError as exc:
+            except (OSError, ValueError, OverflowError) as exc:
                 print(
                     f"  warning: skipping {src.name} — "
                     f"could not read modification time: {exc}",
@@ -469,6 +502,17 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="only organize document files (pdf, txt, ...); everything else is left alone",
     )
+    parser.add_argument(
+        "--exclude",
+        action="append",
+        default=None,
+        metavar="PATTERN",
+        help=(
+            "leave files matching this glob alone (repeatable); matched "
+            "case-insensitively against the file name (*.tmp) and against "
+            "its path relative to the folder (sub/*.jpg)"
+        ),
+    )
     args = parser.parse_args(argv)
 
     folder = args.folder
@@ -489,11 +533,18 @@ def main(argv: list[str] | None = None) -> int:
 
     only_extensions = allowed_extensions(args.only_images, args.only_docs)
     files = collect_files(
-        folder, args.recursive, by_date=args.by_date, only_extensions=only_extensions
+        folder,
+        args.recursive,
+        by_date=args.by_date,
+        only_extensions=only_extensions,
+        exclude_patterns=args.exclude,
     )
     if not files:
         print(f"Nothing to organize in {folder}")
         return 0
+
+    if args.exclude:
+        print(f"Excluding files matching: {', '.join(args.exclude)}")
 
     if only_extensions is not None:
         kinds = " and ".join(

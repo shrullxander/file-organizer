@@ -7,7 +7,10 @@ not crash the run with a traceback), the --only-images / --only-docs
 filters, the nested-destination-folder bug (a recursive re-run must
 leave files nested inside a destination folder alone), the
 duplicate-name handling report, and the symlink bug (symlinks are
-never moved — moving one into a subfolder breaks a relative target).
+never moved — moving one into a subfolder breaks a relative target),
+the --exclude glob patterns, and the out-of-range-mtime bug (a file
+whose mtime datetime cannot represent must be skipped with a warning
+in --by-date mode, not crash the run with a traceback).
 """
 
 from __future__ import annotations
@@ -462,6 +465,161 @@ class OrganizeTestCase(unittest.TestCase):
         self.assertIn("skipped 1 symlink(s)", err)
         self.assertIn("target.txt  ->  docs/target.txt", out)
         self.assertNotIn("link.jpg  ->", out)
+
+    # -- --exclude glob patterns -----------------------------------------
+    #
+    # --exclude PATTERN (repeatable) leaves matching files exactly where
+    # they are. A pattern matches the file's name (*.tmp) or its path
+    # relative to the folder (sub/*.jpg), case-insensitively.
+
+    def test_exclude_by_name_glob(self) -> None:
+        self.make_file("photo.jpg")
+        self.make_file("scratch.tmp")
+        self.make_file("notes.txt")
+        code, out, _ = self.run_main(
+            self.folder, "--apply", "--exclude", "*.tmp"
+        )
+        self.assertEqual(code, 0, out)
+        self.assertIn("Excluding files matching: *.tmp", out)
+        self.assertEqual(
+            self.tree(),
+            {"images/photo.jpg", "scratch.tmp", "docs/notes.txt",
+             ".organize-undo.json"},
+        )
+        log = json.loads((self.folder / ".organize-undo.json").read_text())
+        self.assertEqual(len(log["moves"]), 2)  # scratch.tmp not logged
+
+    def test_exclude_multiple_patterns(self) -> None:
+        self.make_file("photo.jpg")
+        self.make_file("backup.zip")
+        self.make_file("draft.tmp")
+        self.make_file("notes.txt")
+        code, _, _ = self.run_main(
+            self.folder, "--apply",
+            "--exclude", "*.tmp", "--exclude", "backup*",
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(
+            self.tree(),
+            {"images/photo.jpg", "backup.zip", "draft.tmp",
+             "docs/notes.txt", ".organize-undo.json"},
+        )
+
+    def test_exclude_relative_path_pattern(self) -> None:
+        # sub/*.jpg excludes only the jpgs under sub/ — a top-level jpg
+        # with the same name is still organized.
+        self.make_file("sub/photo.jpg")
+        self.make_file("photo.jpg")
+        self.make_file("sub/report.pdf")
+        code, _, _ = self.run_main(
+            self.folder, "--apply", "--recursive", "--exclude", "sub/*.jpg"
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(
+            self.tree(),
+            {
+                "sub/photo.jpg",
+                "images/photo.jpg",
+                "docs/report.pdf",
+                ".organize-undo.json",
+            },
+        )
+
+    def test_exclude_matches_case_insensitively(self) -> None:
+        self.make_file("SCRATCH.TMP")
+        self.make_file("photo.jpg")
+        code, _, _ = self.run_main(
+            self.folder, "--apply", "--exclude", "*.tmp"
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(
+            self.tree(),
+            {"SCRATCH.TMP", "images/photo.jpg", ".organize-undo.json"},
+        )
+
+    def test_exclude_with_by_date(self) -> None:
+        keep = self.make_file("keep.tmp")
+        set_mtime(keep, 2024, 3)
+        move = self.make_file("photo.jpg")
+        set_mtime(move, 2024, 3)
+        code, _, _ = self.run_main(
+            self.folder, "--apply", "--by-date", "--exclude", "*.tmp"
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(
+            self.tree(), {"keep.tmp", "2024/03/photo.jpg", ".organize-undo.json"}
+        )
+
+    def test_exclude_dry_run_lists_only_non_excluded(self) -> None:
+        self.make_file("photo.jpg")
+        self.make_file("scratch.tmp")
+        code, out, _ = self.run_main(self.folder, "--exclude", "*.tmp")
+        self.assertEqual(code, 0, out)
+        self.assertIn("photo.jpg", out)
+        self.assertNotIn("scratch.tmp", out)
+        self.assertIn("1 file(s) would be moved", out)
+        self.assertEqual(self.tree(), {"photo.jpg", "scratch.tmp"})
+
+    def test_exclude_composes_with_only_images(self) -> None:
+        self.make_file("photo.jpg")
+        self.make_file("thumb.tmp")
+        self.make_file("report.pdf")
+        code, _, _ = self.run_main(
+            self.folder, "--apply", "--only-images", "--exclude", "*.tmp"
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(
+            self.tree(),
+            {"images/photo.jpg", "thumb.tmp", "report.pdf",
+             ".organize-undo.json"},
+        )
+
+    def test_exclude_undo_restores_only_moved_files(self) -> None:
+        self.make_file("photo.jpg")
+        self.make_file("scratch.tmp")
+        self.run_main(self.folder, "--apply", "--exclude", "*.tmp")
+        code, _, _ = self.run_main(self.folder, "--undo")
+        self.assertEqual(code, 0)
+        self.assertEqual(self.tree(), {"photo.jpg", "scratch.tmp"})
+
+    # -- out-of-range mtime in --by-date mode (bug fix) --------------------
+    #
+    # datetime.fromtimestamp raises ValueError/OverflowError — not
+    # OSError — for a timestamp it cannot represent (e.g. year 31690708
+    # from a bad clock or a copied filesystem). Before the fix the whole
+    # run died with an uncaught traceback, even in dry-run, although the
+    # documented behavior is "files whose mtime cannot be read are
+    # skipped with a warning".
+
+    def test_by_date_out_of_range_mtime_is_skipped(self) -> None:
+        weird = self.make_file("weird.jpg")
+        os.utime(weird, (10**15, 10**15))  # mtime datetime can't represent
+        good = self.make_file("photo.jpg")
+        set_mtime(good, 2024, 3)
+        code, out, err = self.run_main(self.folder, "--apply", "--by-date")
+        self.assertEqual(code, 0, out + err)
+        self.assertNotIn("Traceback", err)
+        self.assertIn("warning: skipping weird.jpg", err)
+        self.assertIn("could not read modification time", err)
+        self.assertEqual(
+            self.tree(),
+            {"weird.jpg", "2024/03/photo.jpg", ".organize-undo.json"},
+        )
+        log = json.loads((self.folder / ".organize-undo.json").read_text())
+        self.assertEqual(len(log["moves"]), 1)  # only photo.jpg logged
+
+    def test_by_date_out_of_range_mtime_dry_run(self) -> None:
+        weird = self.make_file("weird.jpg")
+        os.utime(weird, (10**15, 10**15))
+        good = self.make_file("photo.jpg")
+        set_mtime(good, 2024, 3)
+        code, out, err = self.run_main(self.folder, "--by-date")
+        self.assertEqual(code, 0, out + err)
+        self.assertNotIn("Traceback", err)
+        self.assertIn("warning: skipping weird.jpg", err)
+        self.assertIn("2024/03/photo.jpg", out)
+        self.assertIn("1 file(s) would be moved", out)
+        self.assertEqual(self.tree(), {"weird.jpg", "photo.jpg"})
 
 
 if __name__ == "__main__":

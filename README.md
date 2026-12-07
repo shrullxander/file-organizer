@@ -61,6 +61,10 @@ python organize.py /path/to/messy-folder --apply --only-docs
 # Both flags: organize images OR docs, leave everything else alone
 python organize.py /path/to/messy-folder --apply --only-images --only-docs
 
+# Leave temp files (and anything else matching a glob) exactly where they are
+python organize.py /path/to/messy-folder --apply --exclude "*.tmp"
+python organize.py /path/to/messy-folder --apply --exclude "*.tmp" --exclude "backup*"
+
 # Undo the last --apply run (moves every file back where it came from)
 python organize.py /path/to/messy-folder --undo
 
@@ -132,6 +136,26 @@ python organize.py /path/to/messy-folder --apply --only-images
 python organize.py /path/to/messy-folder --apply --by-date --only-docs
 python organize.py /path/to/messy-folder --only-images --only-docs
 ```
+
+## Exclude files (`--exclude`)
+
+`--exclude PATTERN` leaves matching files exactly where they are — they
+are not moved, not listed in a dry-run, and not recorded in the undo log.
+The flag is repeatable, so several patterns can be given at once.
+
+A pattern is a glob, matched case-insensitively against two things:
+
+- the file's **name** — `*.tmp` skips every temp file, `backup*` skips
+  anything starting with `backup`;
+- the file's **path relative to the folder** — `sub/*.jpg` skips only the
+  jpgs under `sub/`, while a top-level `photo.jpg` is still organized.
+
+It composes with everything else: `--only-images --exclude "*.tmp"`
+organizes images except the temp ones, `--by-date --exclude "*.tmp"`
+date-sorts everything but the temp files, and `--recursive` applies the
+patterns at every level. Like the `--only-*` filters, `--exclude` is
+ignored with `--undo` — undo reverses whatever the logged `--apply` run
+actually moved, and an excluded file was never moved in the first place.
 
 ## Duplicate names
 
@@ -211,8 +235,9 @@ The category is decided by the file extension (case-insensitive):
 - **No metadata is used in category mode.** Creation date, size, and
   content play no role; sorting is by type only. (`--by-date` is the
   exception: it sorts by last-modification time, local time, and ignores
-  the extension. A file whose mtime cannot be read is skipped with a
-  warning.)
+  the extension. A file whose mtime cannot be read — including a
+  timestamp so far out of range that it cannot be represented as a
+  date — is skipped with a warning instead of aborting the run.)
 - **Recursive mode skips destination folders**, but a file already inside a
   non-category subfolder is moved up into the top-level category folder —
   its original subfolder is left behind (empty subfolders are not removed).
