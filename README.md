@@ -3,7 +3,9 @@
 A tiny, safe CLI that sorts a folder's files into subfolders by type:
 `images`, `docs`, `audio`, `video`, `archives`, `code`, `other`.
 With `--by-date` it sorts by modification date instead, into
-`YYYY/MM` folders.
+`YYYY/MM` folders. With `--flatten` it does the opposite: it pulls
+every file out of subfolders back to the top level and removes the
+directories left empty.
 
 Python 3.10+, standard library only — nothing to install.
 
@@ -21,6 +23,11 @@ Other safety guarantees:
   destination folder, the incoming file is renamed with a numeric suffix
   (`photo.jpg` → `photo-1.jpg` → `photo-2.jpg`).
 - **Never moves dotfiles** (files whose name starts with `.`).
+- **Never moves files inside hidden directories** (`.git`, `.venv`,
+  `.hidden/` …). In `--recursive` mode the walk descends into them,
+  and a file like `.git/config` is not itself a dotfile — without this
+  guard a recursive run would have moved it into a category folder
+  and corrupted the repository or environment.
 - **Never moves symlinks** (see below).
 - **Never moves the script itself**, even if you run it from inside the
   folder you're organizing.
@@ -64,6 +71,9 @@ python organize.py /path/to/messy-folder --apply --only-images --only-docs
 # Leave temp files (and anything else matching a glob) exactly where they are
 python organize.py /path/to/messy-folder --apply --exclude "*.tmp"
 python organize.py /path/to/messy-folder --apply --exclude "*.tmp" --exclude "backup*"
+
+# Flatten: pull every file out of subfolders to the top level, remove empty dirs
+python organize.py /path/to/messy-folder --apply --flatten
 
 # Undo the last --apply run (moves every file back where it came from)
 python organize.py /path/to/messy-folder --undo
@@ -157,6 +167,49 @@ patterns at every level. Like the `--only-*` filters, `--exclude` is
 ignored with `--undo` — undo reverses whatever the logged `--apply` run
 actually moved, and an excluded file was never moved in the first place.
 
+## Flatten subfolders (`--flatten`)
+
+`--flatten` is the inverse of sorting: it moves every file sitting in
+a subfolder (at any depth) up to the folder's top level, then removes
+the directories left empty — deepest first. Files already at the top
+level stay put. Name collisions are handled the same way as everywhere
+else: a nested `photo.jpg` landing next to a top-level `photo.jpg`
+becomes `photo-1.jpg`, and the rename is reported.
+
+```bash
+python organize.py /path/to/messy-folder --apply --flatten
+python organize.py /path/to/messy-folder --flatten            # dry-run: see the plan
+python organize.py /path/to/messy-folder --apply --flatten --exclude "*.tmp"
+python organize.py /path/to/messy-folder --apply --flatten --only-images
+python organize.py /path/to/messy-folder --undo               # put every file back where it came from
+```
+
+What it does and does not remove:
+
+- A directory is removed only if the flatten actually emptied it. A
+  directory that still holds an excluded file, a dotfile, a symlink,
+  or a file whose move failed is kept.
+- A pre-existing empty directory that lost no files is left alone —
+  it has nothing to do with the flatten.
+- Pulling files out of a category folder works too: after a category
+  run, `--flatten` moves `images/photo.jpg` back to the top level and
+  removes the now-empty `images/`.
+
+How it composes with the other options:
+
+- **Dry-run (default)**: the plan lists every move, plus the
+  directories that would be removed.
+- **`--recursive`**: accepted; flattening is inherently recursive, so
+  the flag changes nothing.
+- **`--exclude` / `--only-images` / `--only-docs`**: only the matching
+  files are flattened; a directory that still holds a non-matching
+  file is kept.
+- **`--undo`**: every `--apply` flatten writes the same
+  `.organize-undo.json` log, so `--undo` puts each file back in the
+  subfolder it came from (recreating the directories as needed).
+- **`--by-date`**: cannot be combined — the two modes disagree about
+  where files go, and the tool exits with a clear error.
+
 ## Duplicate names
 
 If the destination folder already holds a file with the same name, the
@@ -240,7 +293,8 @@ The category is decided by the file extension (case-insensitive):
   date — is skipped with a warning instead of aborting the run.)
 - **Recursive mode skips destination folders**, but a file already inside a
   non-category subfolder is moved up into the top-level category folder —
-  its original subfolder is left behind (empty subfolders are not removed).
+  its original subfolder is left behind (empty subfolders are not removed;
+  use `--flatten` to remove directories left empty).
 
 ## License
 

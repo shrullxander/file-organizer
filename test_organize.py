@@ -10,7 +10,11 @@ duplicate-name handling report, and the symlink bug (symlinks are
 never moved — moving one into a subfolder breaks a relative target),
 the --exclude glob patterns, and the out-of-range-mtime bug (a file
 whose mtime datetime cannot represent must be skipped with a warning
-in --by-date mode, not crash the run with a traceback).
+in --by-date mode, not crash the run with a traceback), the
+hidden-directory bug (a recursive run must leave files inside hidden
+directories like .git/ and .venv/ alone), and --flatten (move all files
+out of subfolders to the top level and remove the directories left
+empty).
 """
 
 from __future__ import annotations
@@ -66,6 +70,13 @@ class OrganizeTestCase(unittest.TestCase):
             str(p.relative_to(self.folder))
             for p in self.folder.rglob("*")
             if p.is_file()
+        }
+
+    def dirs(self) -> set[str]:
+        return {
+            str(p.relative_to(self.folder))
+            for p in self.folder.rglob("*")
+            if p.is_dir()
         }
 
     # -- --by-date mode -------------------------------------------------
@@ -620,6 +631,211 @@ class OrganizeTestCase(unittest.TestCase):
         self.assertIn("2024/03/photo.jpg", out)
         self.assertIn("1 file(s) would be moved", out)
         self.assertEqual(self.tree(), {"weird.jpg", "photo.jpg"})
+
+    # -- hidden directories (bug fix) ------------------------------------
+    #
+    # In --recursive mode rglob descends into hidden directories, and a
+    # file like .git/config is not itself a dotfile, so the dotfile
+    # check did not catch it. Before the fix a recursive run moved those
+    # files into a category folder — corrupting a repository (.git) or
+    # an environment (.venv). Files inside any hidden directory are now
+    # skipped entirely.
+
+    def test_recursive_skips_files_in_hidden_directories(self) -> None:
+        self.make_file(".git/config", "git config")
+        self.make_file(".git/objects/ab/cdef", "object")
+        self.make_file(".venv/lib/site.py", "venv file")
+        self.make_file(".hidden/notes.txt", "hidden notes")
+        self.make_file("loose.jpg")
+        code, out, _ = self.run_main(self.folder, "--apply", "--recursive")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(
+            self.tree(),
+            {
+                ".git/config",
+                ".git/objects/ab/cdef",
+                ".venv/lib/site.py",
+                ".hidden/notes.txt",
+                "images/loose.jpg",
+                ".organize-undo.json",
+            },
+        )
+        log = json.loads((self.folder / ".organize-undo.json").read_text())
+        self.assertEqual(len(log["moves"]), 1)  # only loose.jpg moved
+
+    def test_by_date_recursive_skips_files_in_hidden_directories(self) -> None:
+        hidden = self.make_file(".git/config")
+        set_mtime(hidden, 2024, 3)
+        loose = self.make_file("loose.jpg")
+        set_mtime(loose, 2024, 3)
+        code, _, _ = self.run_main(
+            self.folder, "--apply", "--by-date", "--recursive"
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(
+            self.tree(),
+            {".git/config", "2024/03/loose.jpg", ".organize-undo.json"},
+        )
+
+    def test_flatten_skips_files_in_hidden_directories(self) -> None:
+        self.make_file(".git/config", "git config")
+        self.make_file("sub/photo.jpg")
+        code, _, _ = self.run_main(self.folder, "--apply", "--flatten")
+        self.assertEqual(code, 0)
+        self.assertEqual(
+            self.tree(), {".git/config", "photo.jpg", ".organize-undo.json"}
+        )
+        self.assertEqual(self.dirs(), {".git"})
+
+    # -- --flatten ---------------------------------------------------------
+    #
+    # --flatten moves every file sitting in a subfolder (at any depth)
+    # up to the top level, renaming on collision, and removes the
+    # directories left empty afterwards. Files already at the top level
+    # stay put; the undo log records the moves, so --undo puts each file
+    # back in the subfolder it came from.
+
+    def test_flatten_moves_files_to_root_and_removes_empty_dirs(self) -> None:
+        self.make_file("sub1/photo.jpg")
+        self.make_file("sub2/report.pdf")
+        self.make_file("top.txt")
+        code, out, _ = self.run_main(self.folder, "--apply", "--flatten")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(
+            self.tree(),
+            {"photo.jpg", "report.pdf", "top.txt", ".organize-undo.json"},
+        )
+        self.assertEqual(self.dirs(), set())
+        self.assertIn("removed (left empty) (2):", out)
+        log = json.loads((self.folder / ".organize-undo.json").read_text())
+        self.assertEqual(len(log["moves"]), 2)
+
+    def test_flatten_nested_depths(self) -> None:
+        self.make_file("a/b/c/deep.txt")
+        self.make_file("a/other.txt")
+        code, _, _ = self.run_main(self.folder, "--apply", "--flatten")
+        self.assertEqual(code, 0)
+        self.assertEqual(self.tree(), {"deep.txt", "other.txt", ".organize-undo.json"})
+        self.assertEqual(self.dirs(), set())
+
+    def test_flatten_dry_run_moves_nothing(self) -> None:
+        self.make_file("sub/photo.jpg")
+        self.make_file("sub/report.pdf")
+        code, out, _ = self.run_main(self.folder, "--flatten")
+        self.assertEqual(code, 0, out)
+        self.assertIn("sub/photo.jpg  ->  photo.jpg", out)
+        self.assertIn("sub/report.pdf  ->  report.pdf", out)
+        self.assertIn("2 file(s) would be moved.", out)
+        self.assertIn("would be removed (left empty) (1):", out)
+        self.assertIn("  sub", out)
+        self.assertEqual(self.tree(), {"sub/photo.jpg", "sub/report.pdf"})
+        self.assertEqual(self.dirs(), {"sub"})
+
+    def test_flatten_name_collision_renames(self) -> None:
+        self.make_file("photo.jpg", "root file")
+        self.make_file("sub/photo.jpg", "nested file")
+        code, out, _ = self.run_main(self.folder, "--apply", "--flatten")
+        self.assertEqual(code, 0, out)
+        self.assertIn("Renamed to avoid overwriting (1):", out)
+        self.assertIn("photo.jpg  ->  photo-1.jpg", out)
+        self.assertEqual(
+            self.tree(), {"photo.jpg", "photo-1.jpg", ".organize-undo.json"}
+        )
+        self.assertEqual(self.dirs(), set())
+
+    def test_flatten_pulls_files_out_of_category_folders(self) -> None:
+        # Flattening is the inverse of a category run: files already
+        # sorted into images/ come back to the top level.
+        self.make_file("images/photo.jpg")
+        self.make_file("docs/report.pdf")
+        code, _, _ = self.run_main(self.folder, "--apply", "--flatten")
+        self.assertEqual(code, 0)
+        self.assertEqual(
+            self.tree(), {"photo.jpg", "report.pdf", ".organize-undo.json"}
+        )
+        self.assertEqual(self.dirs(), set())
+
+    def test_flatten_with_exclude_keeps_dir(self) -> None:
+        self.make_file("keep/photo.jpg")
+        self.make_file("keep/scratch.tmp")
+        self.make_file("gone/report.pdf")
+        code, out, _ = self.run_main(
+            self.folder, "--apply", "--flatten", "--exclude", "*.tmp"
+        )
+        self.assertEqual(code, 0, out)
+        self.assertEqual(
+            self.tree(),
+            {"photo.jpg", "keep/scratch.tmp", "report.pdf", ".organize-undo.json"},
+        )
+        # keep/ still holds the excluded file, so it stays; gone/ is empty.
+        self.assertEqual(self.dirs(), {"keep"})
+        self.assertIn("removed (left empty) (1):", out)
+
+    def test_flatten_with_recursive_flag(self) -> None:
+        # --recursive is accepted and composes: flattening is inherently
+        # recursive, so the flag changes nothing.
+        self.make_file("a/b/deep.txt")
+        code, _, _ = self.run_main(
+            self.folder, "--apply", "--flatten", "--recursive"
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(self.tree(), {"deep.txt", ".organize-undo.json"})
+        self.assertEqual(self.dirs(), set())
+
+    def test_flatten_with_only_images(self) -> None:
+        self.make_file("sub/photo.jpg")
+        self.make_file("sub/report.pdf")
+        code, _, _ = self.run_main(
+            self.folder, "--apply", "--flatten", "--only-images"
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(
+            self.tree(),
+            {"photo.jpg", "sub/report.pdf", ".organize-undo.json"},
+        )
+        # sub/ still holds the doc, so it is kept.
+        self.assertEqual(self.dirs(), {"sub"})
+
+    def test_flatten_undo_restores(self) -> None:
+        self.make_file("sub1/photo.jpg")
+        self.make_file("sub2/nested/report.pdf")
+        self.run_main(self.folder, "--apply", "--flatten")
+        self.assertEqual(self.dirs(), set())
+        code, _, _ = self.run_main(self.folder, "--undo")
+        self.assertEqual(code, 0)
+        self.assertEqual(
+            self.tree(), {"sub1/photo.jpg", "sub2/nested/report.pdf"}
+        )
+        self.assertEqual(self.dirs(), {"sub1", "sub2", "sub2/nested"})
+        self.assertFalse((self.folder / ".organize-undo.json").exists())
+
+    def test_flatten_cannot_combine_with_by_date(self) -> None:
+        self.make_file("sub/photo.jpg")
+        code, out, err = self.run_main(
+            self.folder, "--apply", "--flatten", "--by-date"
+        )
+        self.assertEqual(code, 2, out + err)
+        self.assertIn("error: --flatten and --by-date cannot be combined", err)
+        self.assertEqual(self.tree(), {"sub/photo.jpg"})
+
+    def test_flatten_nothing_to_flatten(self) -> None:
+        self.make_file("photo.jpg")
+        self.make_file("report.pdf")
+        code, out, _ = self.run_main(self.folder, "--apply", "--flatten")
+        self.assertEqual(code, 0, out)
+        self.assertIn("Nothing to flatten", out)
+        self.assertEqual(self.tree(), {"photo.jpg", "report.pdf"})
+        self.assertFalse((self.folder / ".organize-undo.json").exists())
+
+    def test_flatten_keeps_preexisting_empty_dir(self) -> None:
+        # An empty directory that lost no files is unrelated to the
+        # flatten and is left alone.
+        (self.folder / "already-empty").mkdir()
+        self.make_file("sub/photo.jpg")
+        code, _, _ = self.run_main(self.folder, "--apply", "--flatten")
+        self.assertEqual(code, 0)
+        self.assertEqual(self.tree(), {"photo.jpg", ".organize-undo.json"})
+        self.assertEqual(self.dirs(), {"already-empty"})
 
 
 if __name__ == "__main__":

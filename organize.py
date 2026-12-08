@@ -11,11 +11,16 @@ SAFETY FIRST
   the run ends with a "Renamed to avoid overwriting" report listing every
   file that was renamed (dry-run shows it too).
 * Never moves dotfiles (names starting with ".") or the script itself.
+* Never moves files inside a hidden directory (.git, .venv, .hidden/):
+  in --recursive mode the walk descends into them, and a file like
+  .git/config is not itself a dotfile, so it needs its own guard —
+  moving files out of .git would corrupt a repository.
 * Never moves symlinks: a symlink is left exactly where it is, because
   moving it into a subfolder can break a relative target (the linked
   file itself is organized normally). Skipped symlinks are reported.
 * Never moves a file that is already inside one of the category folders.
 * Files are only moved, never deleted. Directories are never moved.
+  (With --flatten, directories left empty by the move are removed.)
 
 Python 3.10+, standard library only.
 
@@ -30,6 +35,20 @@ Usage:
     python organize.py <folder> --apply --only-docs     # only documents
     python organize.py <folder> --apply --only-images --only-docs  # images OR docs
     python organize.py <folder> --apply --exclude "*.tmp" --exclude "backup*"
+    python organize.py <folder> --apply --flatten       # pull files out of subfolders to the root
+
+--flatten moves every file sitting in a subfolder (at any depth) up to
+the folder's top level, renaming on collision exactly like the category
+sort (photo.jpg -> photo-1.jpg), and removes the directories left empty
+afterwards — deepest first, and only directories that actually lost
+files: a pre-existing empty directory unrelated to the move is left
+alone, and a directory that still holds an excluded file, a dotfile, a
+symlink, or a file whose move failed is kept. It composes with dry-run
+(the plan lists the moves and the directories that would be removed),
+--recursive (accepted; flattening is inherently recursive, so the flag
+changes nothing), --exclude, and the --only-* filters, and every
+--apply run writes the same undo log, so --undo puts each file back in
+the subfolder it came from. It cannot be combined with --by-date.
 
 --exclude PATTERN (repeatable) leaves matching files exactly where they
 are: a pattern is matched case-insensitively against the file's name
@@ -193,24 +212,37 @@ def collect_files(
     by_date: bool = False,
     only_extensions: frozenset[str] | None = None,
     exclude_patterns: list[str] | None = None,
+    flatten: bool = False,
 ) -> list[Path]:
     """Collect the files to organize (top level, or all levels if recursive).
 
-    Skips dotfiles, the script itself, symlinks (moving one into a
-    subfolder can break a relative target — the linked file itself is
-    still organized normally), files whose extension is not in
+    Skips dotfiles, the script itself, files inside a hidden directory
+    (.git, .venv, .hidden/ — in recursive mode the walk descends into
+    them, and a file like .git/config is not itself a dotfile, so the
+    dotfile check alone does not catch it; moving files out of .git
+    would corrupt a repository), symlinks (moving one into a subfolder
+    can break a relative target — the linked file itself is still
+    organized normally), files whose extension is not in
     ``only_extensions`` (when a --only-* filter is active), files
     matching an --exclude glob pattern, and files already inside a
     destination folder (so re-runs are no-ops for already-sorted files):
     in category mode that is a category folder, in --by-date mode a
     YYYY/MM date folder. Skipped symlinks are reported once, on stderr.
+
+    With --flatten the collection is different: every file sitting in a
+    subfolder at any depth is collected (flattening is inherently
+    recursive, so the ``recursive`` flag changes nothing), files already
+    at the top level are skipped (they have nowhere to go), and the
+    destination-folder skip does not apply — pulling files back out of
+    a category folder is exactly what flattening is for. The dotfile,
+    hidden-directory, symlink, filter and exclude skips still apply.
     """
     script_path = Path(__file__).resolve()
     category_names = set(CATEGORIES) | {FALLBACK_CATEGORY}
     files: list[Path] = []
     skipped_symlinks = 0
 
-    if recursive:
+    if recursive or flatten:
         iterator = folder.rglob("*")
     else:
         iterator = folder.iterdir()
@@ -230,6 +262,18 @@ def collect_files(
             continue
         if entry.resolve() == script_path:
             continue
+        rel_parts = entry.relative_to(folder).parts
+        # Never touch files inside a hidden directory. In recursive mode
+        # rglob descends into .git, .venv and the like, and a file such
+        # as .git/config does not start with "." itself, so the dotfile
+        # check above does not catch it. Before this guard a recursive
+        # run moved those files into a category folder, corrupting the
+        # hidden directory's contents.
+        if any(part.startswith(".") for part in rel_parts[:-1]):
+            continue
+        if flatten and len(rel_parts) == 1:
+            # Already at the top level — nothing to flatten.
+            continue
         if only_extensions is not None and entry.suffix.lower() not in only_extensions:
             continue
         if exclude_patterns and matches_exclude(entry, folder, exclude_patterns):
@@ -248,19 +292,21 @@ def collect_files(
         # still works. A nested folder named "docs" deeper down
         # (sub/docs/x.jpg) is just a normal subfolder, and its files
         # are organized as usual.
-        rel_parts = entry.relative_to(folder).parts
-        if not by_date:
-            if len(rel_parts) >= 2 and rel_parts[0] in category_names:
-                continue
-        else:
-            # In --by-date mode the destination is two levels deep
-            # (YYYY/MM), so a file already there has a year folder as
-            # its first component and a month folder as its second.
-            if (
-                len(rel_parts) >= 3
-                and is_date_folder_name(rel_parts[0], rel_parts[1])
-            ):
-                continue
+        # In --flatten mode this check is skipped: the destination is
+        # the top level, so no file can already be "in" it.
+        if not flatten:
+            if not by_date:
+                if len(rel_parts) >= 2 and rel_parts[0] in category_names:
+                    continue
+            else:
+                # In --by-date mode the destination is two levels deep
+                # (YYYY/MM), so a file already there has a year folder as
+                # its first component and a month folder as its second.
+                if (
+                    len(rel_parts) >= 3
+                    and is_date_folder_name(rel_parts[0], rel_parts[1])
+                ):
+                    continue
         files.append(entry)
 
     if skipped_symlinks:
@@ -293,12 +339,13 @@ def print_rename_report(renamed: list[tuple[Path, Path]], folder: Path) -> None:
 
 
 def plan_moves(
-    folder: Path, files: list[Path], by_date: bool = False
+    folder: Path, files: list[Path], by_date: bool = False, flatten: bool = False
 ) -> list[tuple[Path, Path]]:
     """Map each source file to its destination, applying the no-overwrite rule.
 
     Category mode (default): <folder>/<category>/<name>.
     --by-date mode: <folder>/YYYY/MM/<name>, from the file's mtime.
+    --flatten mode: <folder>/<name> — every file goes to the top level.
     Files whose mtime cannot be read are skipped with a warning. That
     includes timestamps datetime cannot represent at all (e.g. an
     out-of-range mtime from a bad clock or a copied filesystem, which
@@ -310,7 +357,9 @@ def plan_moves(
     # same name landing in the same category don't collide with each other.
     claimed: set[Path] = set()
     for src in files:
-        if by_date:
+        if flatten:
+            dest_dir = folder
+        elif by_date:
             try:
                 year, month = date_parts(src)
             except (OSError, ValueError, OverflowError) as exc:
@@ -327,6 +376,66 @@ def plan_moves(
         claimed.add(dest)
         moves.append((src, dest))
     return moves
+
+
+def dirs_emptied_by_moves(
+    folder: Path, moved_sources: list[Path] | set[Path]
+) -> list[Path]:
+    """Directories that would be left empty after moving ``moved_sources``.
+
+    Only directories that actually lost files are candidates: a
+    pre-existing empty directory unrelated to the move is left alone.
+    A directory counts as emptied when every entry left in it is either
+    a moved file or a subdirectory that is itself emptied. Candidates
+    are judged deepest-first, so a parent is judged after its children.
+    """
+    moved = set(moved_sources)
+    candidates: set[Path] = set()
+    for src in moved:
+        for parent in src.parents:
+            if parent == folder:
+                break
+            candidates.add(parent)
+    emptied: set[Path] = set()
+    result: list[Path] = []
+    for directory in sorted(candidates, key=lambda p: len(p.parts), reverse=True):
+        try:
+            entries = list(directory.iterdir())
+        except OSError:
+            continue
+        if all(entry in moved or entry in emptied for entry in entries):
+            emptied.add(directory)
+            result.append(directory)
+    return result
+
+
+def remove_empty_dirs(directories: list[Path]) -> list[Path]:
+    """Remove each directory in ``directories`` if it is actually empty.
+
+    Attempts deepest-first; a directory that is not empty — a file was
+    left behind by an --exclude, a dotfile, a symlink, or a failed move
+    — is left alone. Returns the directories actually removed.
+    """
+    removed: list[Path] = []
+    for directory in sorted(directories, key=lambda p: len(p.parts), reverse=True):
+        try:
+            directory.rmdir()
+        except OSError:
+            continue
+        removed.append(directory)
+    return removed
+
+
+def print_empty_dirs_report(
+    directories: list[Path], folder: Path, dry_run: bool = False
+) -> None:
+    """Print which directories were (or would be) removed after flattening."""
+    if not directories:
+        return
+    verb = "would be removed (left empty)" if dry_run else "removed (left empty)"
+    print(f"\nDirectories {verb} ({len(directories)}):")
+    for directory in sorted(directories):
+        print(f"  {directory.relative_to(folder)}")
 
 
 def resolve_log_path(folder: Path, log_arg: str | None) -> Path:
@@ -457,7 +566,9 @@ def main(argv: list[str] | None = None) -> int:
         prog="organize.py",
         description=(
             "Sort a folder's files into subfolders by type "
-            "(or, with --by-date, by year/month of modification date). "
+            "(or, with --by-date, by year/month of modification date; "
+            "or, with --flatten, pull files out of subfolders to the "
+            "top level). "
             "Dry-run by default; use --apply to actually move files."
         ),
     )
@@ -491,6 +602,14 @@ def main(argv: list[str] | None = None) -> int:
         "--by-date",
         action="store_true",
         help="sort by modification date into YYYY/MM folders instead of by type",
+    )
+    parser.add_argument(
+        "--flatten",
+        action="store_true",
+        help=(
+            "move all files out of subfolders to the top level and "
+            "remove directories left empty (cannot combine with --by-date)"
+        ),
     )
     parser.add_argument(
         "--only-images",
@@ -531,6 +650,10 @@ def main(argv: list[str] | None = None) -> int:
         # only ever held the filtered moves.
         return do_undo(log_path)
 
+    if args.flatten and args.by_date:
+        print("error: --flatten and --by-date cannot be combined", file=sys.stderr)
+        return 2
+
     only_extensions = allowed_extensions(args.only_images, args.only_docs)
     files = collect_files(
         folder,
@@ -538,13 +661,20 @@ def main(argv: list[str] | None = None) -> int:
         by_date=args.by_date,
         only_extensions=only_extensions,
         exclude_patterns=args.exclude,
+        flatten=args.flatten,
     )
     if not files:
-        print(f"Nothing to organize in {folder}")
+        if args.flatten:
+            print(f"Nothing to flatten in {folder}")
+        else:
+            print(f"Nothing to organize in {folder}")
         return 0
 
     if args.exclude:
         print(f"Excluding files matching: {', '.join(args.exclude)}")
+
+    if args.flatten:
+        print("Flatten: files in subfolders will be moved to the top level.")
 
     if only_extensions is not None:
         kinds = " and ".join(
@@ -554,14 +684,20 @@ def main(argv: list[str] | None = None) -> int:
         )
         print(f"Filter: only {kinds} files will be organized.")
 
-    moves = plan_moves(folder, files, by_date=args.by_date)
+    moves = plan_moves(folder, files, by_date=args.by_date, flatten=args.flatten)
 
     if not args.apply:
         print(f"DRY RUN — no files will be moved. Use --apply to move them.")
         for src, dest in moves:
-            print(f"  {src.name}  ->  {dest.relative_to(folder)}")
+            print(f"  {src.relative_to(folder)}  ->  {dest.relative_to(folder)}")
         print(f"\n{len(moves)} file(s) would be moved.")
         print_rename_report(renamed_moves(moves), folder)
+        if args.flatten:
+            print_empty_dirs_report(
+                dirs_emptied_by_moves(folder, [src for src, _ in moves]),
+                folder,
+                dry_run=True,
+            )
         return 0
 
     moved = 0
@@ -580,9 +716,19 @@ def main(argv: list[str] | None = None) -> int:
         except OSError as exc:
             print(f"error: could not move {src} -> {dest}: {exc}", file=sys.stderr)
             continue
-        print(f"  {src.name}  ->  {dest.relative_to(folder)}")
+        print(f"  {src.relative_to(folder)}  ->  {dest.relative_to(folder)}")
         moved += 1
         successful.append((src, dest))
+
+    if args.flatten and successful:
+        # Remove the directories the flatten left empty (deepest first).
+        # Computed from the moves that actually succeeded, so a directory
+        # that still holds a failed, excluded or hidden file is kept.
+        removed_dirs = remove_empty_dirs(
+            dirs_emptied_by_moves(folder, [src for src, _ in successful])
+        )
+    else:
+        removed_dirs = []
 
     if successful:
         try:
@@ -594,6 +740,8 @@ def main(argv: list[str] | None = None) -> int:
 
     print(f"\n{moved} of {len(moves)} file(s) moved.")
     print_rename_report(renamed_moves(successful), folder)
+    if args.flatten:
+        print_empty_dirs_report(removed_dirs, folder)
     return 0 if moved == len(moves) else 1
 
 
