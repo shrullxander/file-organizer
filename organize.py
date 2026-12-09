@@ -31,6 +31,8 @@ Usage:
     python organize.py <folder> --apply --by-date
     python organize.py <folder> --apply --by-extension  # category/ext/ subfolders
     python organize.py <folder> --apply --by-date --by-extension
+    python organize.py <folder> --apply --by-size       # tiny/small/medium/large
+    python organize.py <folder> --apply --by-size --by-extension
     python organize.py <folder> --undo     # reverse the last --apply run
     python organize.py <folder> --undo --log /path/to/log.json
     python organize.py <folder> --apply --only-images   # only image files
@@ -74,6 +76,18 @@ goes to <folder>/YYYY/MM/ (year/month of its mtime, local time).
 Category mode is the default. Both modes record the same undo log, so
 --undo reverses a --by-date run exactly like a category run.
 
+--by-size sorts by file size instead of by type: each file goes to a
+size bucket — <folder>/tiny/ (under 100 KiB), <folder>/small/ (under
+1 MiB), <folder>/medium/ (under 10 MiB) or <folder>/large/ (10 MiB
+and up). It composes with --by-extension (bucket/ext/ subfolders),
+--recursive, --exclude, the --only-* filters and dry-run, and every
+--apply run writes the same undo log, so --undo reverses a --by-size
+run exactly like a category run. It cannot be combined with --by-date
+(both choose the sort mode) or --flatten (flattening pulls files to
+the top level, which leaves no folder to bucket by). Re-runs are
+still no-ops for files already sorted: a file in tiny/ is already in
+its destination, just as a file in images/ was.
+
 --by-extension adds one more level inside the destination folder: each
 file goes to <category>/<ext>/ (or <YYYY>/<MM>/<ext>/ with --by-date),
 where <ext> is the file's extension without the dot, lowercase
@@ -101,7 +115,7 @@ import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
-__version__ = "1.7.0"
+__version__ = "1.8.0"
 
 # Extension -> category. Extensions are matched case-insensitively.
 CATEGORIES: dict[str, set[str]] = {
@@ -179,6 +193,28 @@ def is_date_folder_name(year: str, month: str) -> bool:
     )
 
 
+# Size buckets for --by-size: (upper bound in bytes, folder name).
+# A file goes to the first bucket whose bound it is under; anything
+# 10 MiB and up lands in "large".
+SIZE_BUCKETS: tuple[tuple[int, str], ...] = (
+    (100 * 1024, "tiny"),        # under 100 KiB
+    (1024 * 1024, "small"),      # under 1 MiB
+    (10 * 1024 * 1024, "medium"),  # under 10 MiB
+)
+SIZE_BUCKET_LARGE = "large"
+SIZE_BUCKET_NAMES = frozenset(
+    [name for _bound, name in SIZE_BUCKETS] + [SIZE_BUCKET_LARGE])
+
+
+def size_bucket(path: Path) -> str:
+    """Return the --by-size bucket folder name for a file, from its size."""
+    size = path.stat().st_size
+    for bound, name in SIZE_BUCKETS:
+        if size < bound:
+            return name
+    return SIZE_BUCKET_LARGE
+
+
 def unique_destination(dest: Path, taken: set[Path] | frozenset[Path] = frozenset()) -> Path:
     """Return a destination path that does not overwrite an existing file.
 
@@ -237,6 +273,7 @@ def collect_files(
     only_extensions: frozenset[str] | None = None,
     exclude_patterns: list[str] | None = None,
     flatten: bool = False,
+    by_size: bool = False,
 ) -> list[Path]:
     """Collect the files to organize (top level, or all levels if recursive).
 
@@ -319,7 +356,13 @@ def collect_files(
         # In --flatten mode this check is skipped: the destination is
         # the top level, so no file can already be "in" it.
         if not flatten:
-            if not by_date:
+            if by_size:
+                # In --by-size mode the destination is one level deep
+                # (tiny/small/medium/large), so a file already there
+                # has a bucket folder as its first component.
+                if len(rel_parts) >= 2 and rel_parts[0] in SIZE_BUCKET_NAMES:
+                    continue
+            elif not by_date:
                 if len(rel_parts) >= 2 and rel_parts[0] in category_names:
                     continue
             else:
@@ -364,12 +407,14 @@ def print_rename_report(renamed: list[tuple[Path, Path]], folder: Path) -> None:
 
 def plan_moves(
     folder: Path, files: list[Path], by_date: bool = False, flatten: bool = False,
-    by_extension: bool = False,
+    by_extension: bool = False, by_size: bool = False,
 ) -> list[tuple[Path, Path]]:
     """Map each source file to its destination, applying the no-overwrite rule.
 
     Category mode (default): <folder>/<category>/<name>.
     --by-date mode: <folder>/YYYY/MM/<name>, from the file's mtime.
+    --by-size mode: <folder>/<bucket>/<name>, from the file's size
+    (tiny/small/medium/large).
     --flatten mode: <folder>/<name> — every file goes to the top level.
     --by-extension adds one level inside the destination folder:
     <folder>/<category>/<ext>/<name> (or <folder>/YYYY/MM/<ext>/<name>
@@ -379,6 +424,7 @@ def plan_moves(
     out-of-range mtime from a bad clock or a copied filesystem, which
     raises ValueError/OverflowError from fromtimestamp, not OSError):
     one weird timestamp must not abort the whole run with a traceback.
+    Files whose size cannot be read are skipped the same way.
     """
     moves: list[tuple[Path, Path]] = []
     # Track destinations claimed within this run, so two sources with the
@@ -398,6 +444,17 @@ def plan_moves(
                 )
                 continue
             dest_dir = folder / year / month
+        elif by_size:
+            try:
+                bucket = size_bucket(src)
+            except OSError as exc:
+                print(
+                    f"  warning: skipping {src.name} — "
+                    f"could not read file size: {exc}",
+                    file=sys.stderr,
+                )
+                continue
+            dest_dir = folder / bucket
         else:
             dest_dir = folder / category_for(src)
         if by_extension and not flatten:
@@ -560,14 +617,30 @@ def do_undo(log_path: Path) -> int:
             remaining.append(entry)
             continue
         if original.exists():
-            print(
-                f"  warning: skipping {original.name} — "
-                f"a file already exists at {original}, not overwriting",
-                file=sys.stderr,
-            )
-            skipped += 1
-            remaining.append(entry)
-            continue
+            # An empty directory at the original path is an artifact of
+            # the --apply run itself: moving a file into a folder named
+            # after the file (e.g. a file called "docs" moved to
+            # other/, while bbb.pdf moved into docs/) creates that
+            # folder, and undo restores bbb.pdf out of it first,
+            # leaving the empty directory behind. Without this the
+            # file's own restore was skipped as "a file already exists"
+            # and the undo never completed. Only an *empty* directory
+            # is removed; a non-empty one (or a real file) still blocks
+            # the restore, as before.
+            if original.is_dir():
+                try:
+                    original.rmdir()
+                except OSError:
+                    pass
+            if original.exists():
+                print(
+                    f"  warning: skipping {original.name} — "
+                    f"a file already exists at {original}, not overwriting",
+                    file=sys.stderr,
+                )
+                skipped += 1
+                remaining.append(entry)
+                continue
         try:
             original.parent.mkdir(parents=True, exist_ok=True)
             shutil.move(str(current), str(original))
@@ -603,6 +676,7 @@ def main(argv: list[str] | None = None) -> int:
         description=(
             "Sort a folder's files into subfolders by type "
             "(or, with --by-date, by year/month of modification date; "
+            "or, with --by-size, by file size into tiny/small/medium/large; "
             "or, with --flatten, pull files out of subfolders to the "
             "top level). "
             "Dry-run by default; use --apply to actually move files."
@@ -638,6 +712,13 @@ def main(argv: list[str] | None = None) -> int:
         "--by-date",
         action="store_true",
         help="sort by modification date into YYYY/MM folders instead of by type",
+    )
+    parser.add_argument(
+        "--by-size",
+        action="store_true",
+        help="sort by file size into tiny/ (<100 KiB), small/ (<1 MiB), "
+             "medium/ (<10 MiB) or large/ (10 MiB and up) folders instead "
+             "of by type; cannot be combined with --by-date or --flatten",
     )
     parser.add_argument(
         "--by-extension",
@@ -701,6 +782,15 @@ def main(argv: list[str] | None = None) -> int:
     if args.flatten and args.by_date:
         print("error: --flatten and --by-date cannot be combined", file=sys.stderr)
         return 2
+    if args.by_size and args.by_date:
+        print("error: --by-size and --by-date cannot be combined "
+              "(both choose how files are sorted)", file=sys.stderr)
+        return 2
+    if args.by_size and args.flatten:
+        print("error: --by-size and --flatten cannot be combined "
+              "(--flatten pulls files to the top level, leaving no "
+              "folder to sort by size into)", file=sys.stderr)
+        return 2
     if args.flatten and args.by_extension:
         print("error: --flatten and --by-extension cannot be combined "
               "(--flatten pulls files to the top level, leaving no "
@@ -715,6 +805,7 @@ def main(argv: list[str] | None = None) -> int:
         only_extensions=only_extensions,
         exclude_patterns=args.exclude,
         flatten=args.flatten,
+        by_size=args.by_size,
     )
     if not files:
         if args.flatten:
@@ -733,6 +824,10 @@ def main(argv: list[str] | None = None) -> int:
         print("Sort by extension: each destination folder gets one "
               "subfolder per extension.")
 
+    if args.by_size:
+        print("Sort by size: tiny/ (<100 KiB), small/ (<1 MiB), "
+              "medium/ (<10 MiB), large/ (10 MiB and up).")
+
     if only_extensions is not None:
         kinds = " and ".join(
             name
@@ -743,7 +838,28 @@ def main(argv: list[str] | None = None) -> int:
 
     moves = plan_moves(folder, files, by_date=args.by_date,
                        flatten=args.flatten,
-                       by_extension=args.by_extension)
+                       by_extension=args.by_extension,
+                       by_size=args.by_size)
+
+    if not args.flatten:
+        # A file whose name matches a destination folder ("images")
+        # blocks every move into that folder until it is moved away
+        # itself: mkdir raises FileExistsError while the file sits
+        # there. plan_moves() returns moves in collection order, so a
+        # same-named file can sort after the files it blocks ("aaa.jpg"
+        # before "images") and the run used to fail on the first file,
+        # leaving the rest unmoved with a partial undo log. Move the
+        # blockers first: a move is a blocker when its source name is
+        # the top folder of any destination in this run. The sort is
+        # stable, so the order of the remaining moves is unchanged.
+        # (A same-named file that is NOT being moved — excluded, or a
+        # dotfile — still blocks its folder; that stays a per-file
+        # error, as before.)
+        dest_top_names = {
+            dest.relative_to(folder).parts[0] for _src, dest in moves
+        }
+        moves.sort(key=lambda move: 0 if move[0].name in dest_top_names
+                   else 1)
 
     if not args.apply:
         print(f"DRY RUN — no files will be moved. Use --apply to move them.")

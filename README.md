@@ -3,9 +3,10 @@
 A tiny, safe CLI that sorts a folder's files into subfolders by type:
 `images`, `docs`, `audio`, `video`, `archives`, `code`, `other`.
 With `--by-date` it sorts by modification date instead, into
-`YYYY/MM` folders. With `--flatten` it does the opposite: it pulls
-every file out of subfolders back to the top level and removes the
-directories left empty.
+`YYYY/MM` folders. With `--by-size` it sorts by file size instead,
+into `tiny`/`small`/`medium`/`large` folders. With `--flatten` it does
+the opposite: it pulls every file out of subfolders back to the top
+level and removes the directories left empty.
 
 Python 3.10+, standard library only — nothing to install.
 
@@ -40,9 +41,12 @@ Other safety guarantees:
 - **Files are only moved, never deleted.** Directories are never moved.
 - **A blocked destination is a clean error, not a crash.** If a regular
   file in the folder happens to have exactly the name of a destination
-  folder (e.g. a file literally called `images`), the files that would
-  go there are reported as failed moves and the run continues with the
-  rest; the moves that did succeed are still recorded in the undo log.
+  folder (e.g. a file literally called `images`), it is moved out of
+  the way first, so the files that go there still land. Only a
+  same-named file that is *not* being moved at all (excluded with
+  `--exclude`, or a dotfile) still blocks its folder: those moves are
+  reported as failed and the run continues with the rest; the moves
+  that did succeed are still recorded in the undo log.
 
 ## Usage
 
@@ -58,6 +62,9 @@ python organize.py /path/to/messy-folder --apply --recursive
 
 # Sort by modification date instead of by type (YYYY/MM folders)
 python organize.py /path/to/messy-folder --apply --by-date
+
+# Sort by file size instead of by type (tiny/small/medium/large)
+python organize.py /path/to/messy-folder --apply --by-size
 
 # One subfolder per extension inside each destination folder
 python organize.py /path/to/messy-folder --apply --by-extension
@@ -118,6 +125,27 @@ run writes the same `.organize-undo.json` log — so `--undo` reverses a
 no-op for files already in their `YYYY/MM` folder, and switching modes
 re-sorts: files left in category folders by an earlier category run are
 picked up by a `--by-date` run, and vice versa.
+
+## Sort by size (`--by-size`)
+
+With `--by-size`, files are grouped by size instead of by type: each
+file goes to `tiny/` (under 100 KiB), `small/` (under 1 MiB),
+`medium/` (under 10 MiB) or `large/` (10 MiB and up). The bounds are
+"under", so a file of exactly 100 KiB is `small`, not `tiny`.
+
+```bash
+python organize.py /path/to/messy-folder --apply --by-size
+python organize.py /path/to/messy-folder --apply --by-size --by-extension
+```
+
+Everything else works the same as category mode: dry-run is still the
+default, name collisions still get a numeric suffix, and every `--apply`
+run writes the same `.organize-undo.json` log — so `--undo` reverses a
+`--by-size` run exactly like a category run. Re-running `--by-size` is a
+no-op for files already in their bucket folder. It composes with
+`--by-extension` (`tiny/jpg/`, `large/zip/`), `--recursive`,
+`--exclude`, the `--only-*` filters, and dry-run; it cannot be combined
+with `--by-date` (both choose how files are sorted) or `--flatten`.
 
 ## Sort into extension subfolders (`--by-extension`)
 

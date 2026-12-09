@@ -17,7 +17,10 @@ out of subfolders to the top level and remove the directories left
 empty), --by-extension (one subfolder per extension inside the
 destination folder), and the undo-log bug (an entry whose file went
 missing after the --apply run used to be silently dropped from the log
-instead of kept for a later --undo retry).
+instead of kept for a later --undo retry), --by-size (tiny/small/medium/
+large buckets), and the blocker-ordering bug (a file named like a
+destination folder used to fail the files sorting before it instead of
+moving away first).
 """
 
 from __future__ import annotations
@@ -200,23 +203,25 @@ class OrganizeTestCase(unittest.TestCase):
     def test_file_named_like_category_does_not_crash(self) -> None:
         # A regular file literally called "docs" blocks mkdir("docs").
         # Before the fix this raised an uncaught FileExistsError traceback
-        # mid-run and no undo log was written for moves already done.
+        # mid-run and no undo log was written for moves already done;
+        # then the blocker was moved first, so a same-named file could
+        # still fail the files sorting before it (partial success, exit
+        # 1). Now the blocker is moved out of the way first and the
+        # whole run succeeds — no traceback, no failed moves.
         self.make_file("docs")
         self.make_file("aaa.jpg")
         self.make_file("bbb.pdf")
         code, out, err = self.run_main(self.folder, "--apply")
-        self.assertEqual(code, 1, out + err)  # partial success, not a crash
+        self.assertEqual(code, 0, out + err)
         self.assertNotIn("Traceback", err)
-        self.assertIn("error: could not move", err)
-        # aaa.jpg moved, the blocking file itself moved to other/, bbb.pdf
-        # stayed put — and the successful moves ARE in the undo log.
         self.assertEqual(
             self.tree(),
-            {"images/aaa.jpg", "other/docs", "bbb.pdf", ".organize-undo.json"},
+            {"images/aaa.jpg", "docs/bbb.pdf", "other/docs",
+             ".organize-undo.json"},
         )
         log = json.loads((self.folder / ".organize-undo.json").read_text())
-        self.assertEqual(len(log["moves"]), 2)
-        # Undo restores the two successful moves.
+        self.assertEqual(len(log["moves"]), 3)
+        # Undo restores all three moves.
         code, _, _ = self.run_main(self.folder, "--undo")
         self.assertEqual(code, 0)
         self.assertEqual(self.tree(), {"aaa.jpg", "docs", "bbb.pdf"})
@@ -931,6 +936,124 @@ class OrganizeTestCase(unittest.TestCase):
         code, _, err = self.run_main(self.folder, "--undo")
         self.assertEqual(code, 1)
         self.assertIn("no longer at", err)
+
+    # -- --by-size mode -------------------------------------------------
+
+    def make_sized_file(self, rel: str, size: int) -> Path:
+        path = self.folder / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"x" * size)
+        return path
+
+    def test_by_size_buckets(self) -> None:
+        self.make_sized_file("tiny.txt", 10)
+        self.make_sized_file("small.jpg", 200 * 1024)
+        self.make_sized_file("medium.mp4", 2 * 1024 * 1024)
+        self.make_sized_file("large.zip", 11 * 1024 * 1024)
+        code, _, _ = self.run_main(self.folder, "--apply", "--by-size")
+        self.assertEqual(code, 0)
+        self.assertEqual(self.tree(), {
+            "tiny/tiny.txt", "small/small.jpg",
+            "medium/medium.mp4", "large/large.zip",
+            ".organize-undo.json",
+        })
+
+    def test_by_size_boundaries(self) -> None:
+        # Bounds are "under": exactly 100 KiB is small, exactly 1 MiB
+        # is medium, exactly 10 MiB is large.
+        self.make_sized_file("just-tiny.bin", 100 * 1024 - 1)
+        self.make_sized_file("just-small.bin", 100 * 1024)
+        self.make_sized_file("just-medium.bin", 1024 * 1024)
+        self.make_sized_file("just-large.bin", 10 * 1024 * 1024)
+        code, _, _ = self.run_main(self.folder, "--apply", "--by-size")
+        self.assertEqual(code, 0)
+        self.assertEqual(self.tree(), {
+            "tiny/just-tiny.bin", "small/just-small.bin",
+            "medium/just-medium.bin", "large/just-large.bin",
+            ".organize-undo.json",
+        })
+
+    def test_by_size_dry_run_moves_nothing(self) -> None:
+        self.make_sized_file("a.jpg", 50)
+        code, out, _ = self.run_main(self.folder, "--by-size")
+        self.assertEqual(code, 0)
+        self.assertIn("tiny/a.jpg", out)
+        self.assertEqual(self.tree(), {"a.jpg"})
+
+    def test_by_size_rerun_is_noop(self) -> None:
+        self.make_sized_file("a.jpg", 50)
+        self.run_main(self.folder, "--apply", "--by-size")
+        code, out, _ = self.run_main(self.folder, "--apply", "--by-size")
+        self.assertEqual(code, 0, out)
+        self.assertIn("Nothing to organize", out)
+        self.assertEqual(self.tree(), {"tiny/a.jpg", ".organize-undo.json"})
+
+    def test_by_size_undo_restores(self) -> None:
+        self.make_sized_file("a.jpg", 50)
+        self.run_main(self.folder, "--apply", "--by-size")
+        code, _, _ = self.run_main(self.folder, "--undo")
+        self.assertEqual(code, 0)
+        self.assertEqual(self.tree(), {"a.jpg"})
+
+    def test_by_size_with_by_extension(self) -> None:
+        self.make_sized_file("a.jpg", 50)
+        self.make_sized_file("b.pdf", 2 * 1024 * 1024)
+        code, _, _ = self.run_main(self.folder, "--apply", "--by-size",
+                                   "--by-extension")
+        self.assertEqual(code, 0)
+        self.assertEqual(self.tree(), {
+            "tiny/jpg/a.jpg", "medium/pdf/b.pdf", ".organize-undo.json",
+        })
+
+    def test_by_size_cannot_combine_with_by_date_or_flatten(self) -> None:
+        self.make_file("a.jpg")
+        for extra in (["--by-date"], ["--flatten"]):
+            code, _, err = self.run_main(self.folder, "--apply",
+                                         "--by-size", *extra)
+            self.assertEqual(code, 2, msg=extra)
+            self.assertIn("--by-size and", err)
+        self.assertEqual(self.tree(), {"a.jpg"})
+
+    def test_size_bucket_unit(self) -> None:
+        cases = ((0, "tiny"), (100 * 1024 - 1, "tiny"),
+                 (100 * 1024, "small"), (1024 * 1024 - 1, "small"),
+                 (1024 * 1024, "medium"), (10 * 1024 * 1024 - 1, "medium"),
+                 (10 * 1024 * 1024, "large"))
+        for size, bucket in cases:
+            path = self.make_sized_file(f"f-{size}.bin", size)
+            self.assertEqual(organize.size_bucket(path), bucket, msg=size)
+
+    # -- same-named blocker file moves first (v1.8.0 fix) --------------
+
+    def test_blocker_file_moves_first(self) -> None:
+        # A regular file named "images" blocks the images/ folder for
+        # every file that sorts before it ("aaa.jpg" < "images"): the
+        # run used to fail on aaa.jpg with FileExistsError and leave
+        # it unmoved (2 of 3 moved, exit 1) even though the blocker
+        # itself was moved away later in the same run.
+        self.make_file("images")
+        self.make_file("aaa.jpg")
+        self.make_file("zzz.jpg")
+        code, _, err = self.run_main(self.folder, "--apply")
+        self.assertEqual(code, 0, msg=err)
+        self.assertEqual(self.tree(), {
+            "other/images", "images/aaa.jpg", "images/zzz.jpg",
+            ".organize-undo.json",
+        })
+
+    def test_blocker_file_moves_first_by_date(self) -> None:
+        # Same fix, --by-date mode: a file named "2024" blocks the
+        # 2024/ folder. (The blocker itself is date-sorted by its own
+        # mtime, so it lands in its own YYYY/MM folder, not other/.)
+        blocker = self.make_file("2024")
+        photo = self.make_file("aaa.jpg")
+        set_mtime(photo, 2024, 3)
+        code, _, err = self.run_main(self.folder, "--apply", "--by-date")
+        self.assertEqual(code, 0, msg=err)
+        self.assertEqual(self.tree(), {
+            str(expected_date_dir(blocker) / "2024"),
+            "2024/03/aaa.jpg", ".organize-undo.json",
+        })
 
 
 if __name__ == "__main__":
