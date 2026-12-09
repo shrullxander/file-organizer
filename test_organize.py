@@ -14,7 +14,10 @@ in --by-date mode, not crash the run with a traceback), the
 hidden-directory bug (a recursive run must leave files inside hidden
 directories like .git/ and .venv/ alone), and --flatten (move all files
 out of subfolders to the top level and remove the directories left
-empty).
+empty), --by-extension (one subfolder per extension inside the
+destination folder), and the undo-log bug (an entry whose file went
+missing after the --apply run used to be silently dropped from the log
+instead of kept for a later --undo retry).
 """
 
 from __future__ import annotations
@@ -836,6 +839,98 @@ class OrganizeTestCase(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(self.tree(), {"photo.jpg", ".organize-undo.json"})
         self.assertEqual(self.dirs(), {"already-empty"})
+
+    # -- --by-extension mode --------------------------------------------
+
+    def test_by_extension_adds_ext_subfolder(self) -> None:
+        self.make_file("a.jpg")
+        self.make_file("b.png")
+        self.make_file("c.pdf")
+        self.make_file("d.txt")
+        self.make_file("README")
+        code, _, _ = self.run_main(self.folder, "--apply", "--by-extension")
+        self.assertEqual(code, 0)
+        self.assertEqual(self.tree(), {
+            "images/jpg/a.jpg", "images/png/b.png",
+            "docs/pdf/c.pdf", "docs/txt/d.txt",
+            "other/no-extension/README", ".organize-undo.json",
+        })
+
+    def test_by_extension_uppercase_extension_is_lowercased(self) -> None:
+        self.make_file("PHOTO.JPG")
+        code, _, _ = self.run_main(self.folder, "--apply", "--by-extension")
+        self.assertEqual(code, 0)
+        self.assertIn("images/jpg/PHOTO.JPG", self.tree())
+
+    def test_by_extension_with_by_date(self) -> None:
+        photo = self.make_file("a.jpg")
+        set_mtime(photo, 2024, 3)
+        code, _, _ = self.run_main(self.folder, "--apply", "--by-date",
+                                   "--by-extension")
+        self.assertEqual(code, 0)
+        self.assertIn("2024/03/jpg/a.jpg", self.tree())
+
+    def test_by_extension_rerun_is_noop(self) -> None:
+        self.make_file("a.jpg")
+        self.run_main(self.folder, "--apply", "--by-extension")
+        code, out, _ = self.run_main(self.folder, "--by-extension")
+        self.assertEqual(code, 0)
+        self.assertIn("Nothing to organize", out)
+
+    def test_by_extension_dry_run_lists_ext_destinations(self) -> None:
+        self.make_file("a.jpg")
+        code, out, _ = self.run_main(self.folder, "--by-extension")
+        self.assertEqual(code, 0)
+        self.assertIn("images/jpg/a.jpg", out)
+        self.assertEqual(self.tree(), {"a.jpg"})
+
+    def test_by_extension_undo_restores(self) -> None:
+        self.make_file("a.jpg")
+        self.run_main(self.folder, "--apply", "--by-extension")
+        code, _, _ = self.run_main(self.folder, "--undo")
+        self.assertEqual(code, 0)
+        self.assertEqual(self.tree(), {"a.jpg"})
+
+    def test_by_extension_cannot_combine_with_flatten(self) -> None:
+        self.make_file("a.jpg")
+        code, _, err = self.run_main(self.folder, "--apply", "--flatten",
+                                     "--by-extension")
+        self.assertEqual(code, 2)
+        self.assertIn("--flatten and --by-extension cannot be combined", err)
+        self.assertEqual(self.tree(), {"a.jpg"})
+
+    def test_by_extension_unit(self) -> None:
+        self.assertEqual(organize.extension_folder(Path("a.jpg")), "jpg")
+        self.assertEqual(organize.extension_folder(Path("a.JPG")), "jpg")
+        self.assertEqual(organize.extension_folder(Path("README")),
+                         "no-extension")
+
+    # -- --undo keeps entries that could not be restored ---------------
+
+    def test_undo_missing_file_keeps_log_entry(self) -> None:
+        # A moved file deleted after the --apply run: undo warns, keeps
+        # the entry in the log so a later --undo can retry it once the
+        # file is back, and exits 1 — instead of silently dropping the
+        # entry, deleting the log, and reporting success.
+        self.make_file("a.jpg")
+        self.make_file("b.jpg")
+        self.run_main(self.folder, "--apply")
+        (self.folder / "images" / "a.jpg").unlink()
+        log = self.folder / ".organize-undo.json"
+        code, _, err = self.run_main(self.folder, "--undo")
+        self.assertEqual(code, 1)
+        self.assertIn("no longer at", err)
+        self.assertTrue(log.exists())
+        entries = json.loads(log.read_text(encoding="utf-8"))["moves"]
+        self.assertEqual(len(entries), 1)
+        self.assertTrue(entries[0]["from"].endswith("a.jpg"))
+        # The surviving file was still restored.
+        self.assertEqual(self.tree(), {"b.jpg", ".organize-undo.json"})
+        # And a second --undo retries the same entry instead of
+        # reporting "no log".
+        code, _, err = self.run_main(self.folder, "--undo")
+        self.assertEqual(code, 1)
+        self.assertIn("no longer at", err)
 
 
 if __name__ == "__main__":

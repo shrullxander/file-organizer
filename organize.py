@@ -29,6 +29,8 @@ Usage:
     python organize.py <folder> --apply    # actually move files
     python organize.py <folder> --apply --recursive
     python organize.py <folder> --apply --by-date
+    python organize.py <folder> --apply --by-extension  # category/ext/ subfolders
+    python organize.py <folder> --apply --by-date --by-extension
     python organize.py <folder> --undo     # reverse the last --apply run
     python organize.py <folder> --undo --log /path/to/log.json
     python organize.py <folder> --apply --only-images   # only image files
@@ -72,6 +74,17 @@ goes to <folder>/YYYY/MM/ (year/month of its mtime, local time).
 Category mode is the default. Both modes record the same undo log, so
 --undo reverses a --by-date run exactly like a category run.
 
+--by-extension adds one more level inside the destination folder: each
+file goes to <category>/<ext>/ (or <YYYY>/<MM>/<ext>/ with --by-date),
+where <ext> is the file's extension without the dot, lowercase
+("jpg", "pdf"); files with no extension go to "no-extension". It
+composes with --by-date, --recursive, --exclude, the --only-* filters
+and dry-run, and every --apply run writes the same undo log. It cannot
+be combined with --flatten (flattening pulls files to the top level,
+which leaves no folder to subdivide by extension). Re-runs are still
+no-ops for files already sorted: a file in images/jpg/ is already in
+its destination, just as a file in images/ was.
+
 Every --apply run records its moves in <folder>/.organize-undo.json
 (or the path given with --log). --undo reads that log and moves each
 file back to where it came from.
@@ -87,6 +100,8 @@ import shutil
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
+
+__version__ = "1.7.0"
 
 # Extension -> category. Extensions are matched case-insensitively.
 CATEGORIES: dict[str, set[str]] = {
@@ -132,6 +147,15 @@ def category_for(path: Path) -> str:
         if ext in extensions:
             return category
     return FALLBACK_CATEGORY
+
+
+def extension_folder(path: Path) -> str:
+    """Subfolder name for --by-extension: the file's extension without
+    the dot, lowercase ("jpg", "pdf"). Files with no extension go to
+    "no-extension" so they still get their own subfolder instead of
+    landing loose in the category folder."""
+    ext = path.suffix.lower().lstrip(".")
+    return ext if ext else "no-extension"
 
 
 def date_parts(path: Path) -> tuple[str, str]:
@@ -339,13 +363,17 @@ def print_rename_report(renamed: list[tuple[Path, Path]], folder: Path) -> None:
 
 
 def plan_moves(
-    folder: Path, files: list[Path], by_date: bool = False, flatten: bool = False
+    folder: Path, files: list[Path], by_date: bool = False, flatten: bool = False,
+    by_extension: bool = False,
 ) -> list[tuple[Path, Path]]:
     """Map each source file to its destination, applying the no-overwrite rule.
 
     Category mode (default): <folder>/<category>/<name>.
     --by-date mode: <folder>/YYYY/MM/<name>, from the file's mtime.
     --flatten mode: <folder>/<name> — every file goes to the top level.
+    --by-extension adds one level inside the destination folder:
+    <folder>/<category>/<ext>/<name> (or <folder>/YYYY/MM/<ext>/<name>
+    with --by-date); files with no extension go to "no-extension".
     Files whose mtime cannot be read are skipped with a warning. That
     includes timestamps datetime cannot represent at all (e.g. an
     out-of-range mtime from a bad clock or a copied filesystem, which
@@ -372,6 +400,8 @@ def plan_moves(
             dest_dir = folder / year / month
         else:
             dest_dir = folder / category_for(src)
+        if by_extension and not flatten:
+            dest_dir = dest_dir / extension_folder(src)
         dest = unique_destination(dest_dir / src.name, taken=claimed)
         claimed.add(dest)
         moves.append((src, dest))
@@ -522,6 +552,12 @@ def do_undo(log_path: Path) -> int:
                 file=sys.stderr,
             )
             skipped += 1
+            # The entry stays in the log, like every other entry that
+            # could not be restored: a later --undo can retry it once
+            # the file is back. (It used to be dropped here, so a
+            # missing file silently vanished from the log while the
+            # other two failure cases kept their entries.)
+            remaining.append(entry)
             continue
         if original.exists():
             print(
@@ -604,6 +640,14 @@ def main(argv: list[str] | None = None) -> int:
         help="sort by modification date into YYYY/MM folders instead of by type",
     )
     parser.add_argument(
+        "--by-extension",
+        action="store_true",
+        help="add one subfolder per extension inside the destination "
+             "folder (<category>/<ext>/, or <YYYY>/<MM>/<ext>/ with "
+             "--by-date); files with no extension go to 'no-extension'; "
+             "cannot be combined with --flatten",
+    )
+    parser.add_argument(
         "--flatten",
         action="store_true",
         help=(
@@ -632,6 +676,10 @@ def main(argv: list[str] | None = None) -> int:
             "its path relative to the folder (sub/*.jpg)"
         ),
     )
+    parser.add_argument(
+        "--version", action="version",
+        version=f"%(prog)s {__version__}",
+    )
     args = parser.parse_args(argv)
 
     folder = args.folder
@@ -652,6 +700,11 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.flatten and args.by_date:
         print("error: --flatten and --by-date cannot be combined", file=sys.stderr)
+        return 2
+    if args.flatten and args.by_extension:
+        print("error: --flatten and --by-extension cannot be combined "
+              "(--flatten pulls files to the top level, leaving no "
+              "folder to subdivide by extension)", file=sys.stderr)
         return 2
 
     only_extensions = allowed_extensions(args.only_images, args.only_docs)
@@ -676,6 +729,10 @@ def main(argv: list[str] | None = None) -> int:
     if args.flatten:
         print("Flatten: files in subfolders will be moved to the top level.")
 
+    if args.by_extension:
+        print("Sort by extension: each destination folder gets one "
+              "subfolder per extension.")
+
     if only_extensions is not None:
         kinds = " and ".join(
             name
@@ -684,7 +741,9 @@ def main(argv: list[str] | None = None) -> int:
         )
         print(f"Filter: only {kinds} files will be organized.")
 
-    moves = plan_moves(folder, files, by_date=args.by_date, flatten=args.flatten)
+    moves = plan_moves(folder, files, by_date=args.by_date,
+                       flatten=args.flatten,
+                       by_extension=args.by_extension)
 
     if not args.apply:
         print(f"DRY RUN — no files will be moved. Use --apply to move them.")

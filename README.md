@@ -59,6 +59,9 @@ python organize.py /path/to/messy-folder --apply --recursive
 # Sort by modification date instead of by type (YYYY/MM folders)
 python organize.py /path/to/messy-folder --apply --by-date
 
+# One subfolder per extension inside each destination folder
+python organize.py /path/to/messy-folder --apply --by-extension
+
 # Only organize image files (pdfs, mp3s, ... are left alone)
 python organize.py /path/to/messy-folder --apply --only-images
 
@@ -115,6 +118,22 @@ run writes the same `.organize-undo.json` log — so `--undo` reverses a
 no-op for files already in their `YYYY/MM` folder, and switching modes
 re-sorts: files left in category folders by an earlier category run are
 picked up by a `--by-date` run, and vice versa.
+
+## Sort into extension subfolders (`--by-extension`)
+
+With `--by-extension`, each destination folder gets one subfolder per
+extension: `images/jpg/`, `images/png/`, `docs/pdf/`, and so on
+(extension without the dot, lowercase). Files with no extension go to
+`no-extension/`. It composes with `--by-date` (`2024/03/jpg/`), and
+with `--recursive`, `--exclude`, the `--only-*` filters, and dry-run;
+every `--apply` run writes the same undo log. It cannot be combined
+with `--flatten` — flattening pulls files to the top level, leaving no
+folder to subdivide by extension.
+
+```bash
+python organize.py /path/to/messy-folder --apply --by-extension
+python organize.py /path/to/messy-folder --apply --by-date --by-extension
+```
 
 ## Filter by kind (`--only-images` / `--only-docs`)
 
