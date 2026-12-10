@@ -11,7 +11,10 @@ SAFETY FIRST
   the run ends with a "Renamed to avoid overwriting" report listing every
   file that was renamed (dry-run shows it too).
 * Never moves dotfiles (names starting with ".") or the script itself.
-* Never moves files inside a hidden directory (.git, .venv, .hidden/):
+* Never moves the undo log itself: a custom --log path inside the
+  folder is left exactly where it is (the default log is a dotfile,
+  so it was already skipped — but a --log like ./mylog.json used to
+  be moved into a category folder on the next run, orphaning the log).
   in --recursive mode the walk descends into them, and a file like
   .git/config is not itself a dotfile, so it needs its own guard —
   moving files out of .git would corrupt a repository.
@@ -40,6 +43,8 @@ Usage:
     python organize.py <folder> --apply --only-images --only-docs  # images OR docs
     python organize.py <folder> --apply --exclude "*.tmp" --exclude "backup*"
     python organize.py <folder> --apply --flatten       # pull files out of subfolders to the root
+    python organize.py <folder> --apply --rename-pattern "{date}_{name}{ext}"
+    # rename files while organizing (see --rename-pattern below)
 
 --flatten moves every file sitting in a subfolder (at any depth) up to
 the folder's top level, renaming on collision exactly like the category
@@ -99,6 +104,27 @@ which leaves no folder to subdivide by extension). Re-runs are still
 no-ops for files already sorted: a file in images/jpg/ is already in
 its destination, just as a file in images/ was.
 
+--rename-pattern PATTERN renames each file while it is organized:
+the pattern is a file name with placeholders — {name} is the file's
+stem (without extension), {ext} is its suffix including the dot
+("" when there is none), {date} is the file's mtime as YYYY-MM-DD,
+{counter} is a 1-based counter per destination folder, zero-padded to
+3 digits ("001", "002", ...). E.g. --rename-pattern "{date}_{name}{ext}"
+turns photo.jpg (modified 2024-03-15) into 2024-03-15_photo.jpg. It
+composes with --by-date, --by-size, --by-extension, --recursive,
+--exclude, --flatten and dry-run (the plan shows the new names), and
+the undo log records the real destination paths, so --undo restores
+the original names. Two files that rename to the same name in the
+same destination folder still get the numeric-suffix treatment
+(photo.jpg -> photo-1.jpg) and are listed in the rename report; a
+pattern rename on its own is NOT listed there — that report is only
+for collision renames. A pattern containing a path separator, an
+unknown placeholder, or one that would produce an empty file name
+for some file (e.g. "{ext}" for a file with no extension) is rejected
+with a clear error (exit 2) before anything moves. A file whose mtime
+cannot be read is skipped with a warning when the pattern uses
+{date}, exactly like --by-date mode.
+
 Every --apply run records its moves in <folder>/.organize-undo.json
 (or the path given with --log). --undo reads that log and moves each
 file back to where it came from.
@@ -111,11 +137,12 @@ import fnmatch
 import json
 import os
 import shutil
+import string
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
-__version__ = "1.8.0"
+__version__ = "1.9.0"
 
 # Extension -> category. Extensions are matched case-insensitively.
 CATEGORIES: dict[str, set[str]] = {
@@ -170,6 +197,73 @@ def extension_folder(path: Path) -> str:
     landing loose in the category folder."""
     ext = path.suffix.lower().lstrip(".")
     return ext if ext else "no-extension"
+
+
+# Placeholders a --rename-pattern may use.
+RENAME_PATTERN_FIELDS = frozenset({"name", "ext", "date", "counter"})
+
+
+def rename_pattern_fields(pattern: str) -> list[str]:
+    """The placeholder field names used in ``pattern`` ({}-escaped
+    literals excluded). Raises ValueError on malformed braces."""
+    try:
+        parsed = list(string.Formatter().parse(pattern))
+    except ValueError as exc:
+        raise ValueError(f"--rename-pattern is not a valid pattern: {exc}") from exc
+    return [field for _lit, field, _spec, _conv in parsed if field is not None]
+
+
+def validate_rename_pattern(pattern: str) -> None:
+    """Validate a --rename-pattern value, before anything moves.
+
+    Raises ValueError with a clear message when the pattern cannot be
+    used: it must not be empty, must not contain a path separator (a
+    renamed file must stay a plain file name, never a path into another
+    folder), and may only use the placeholders {name}, {ext}, {date}
+    and {counter}. Whether the pattern produces an empty file name for
+    a particular file (e.g. "{ext}" for a file with no extension) can
+    only be known per file, so that check lives in plan_moves().
+    """
+    if not pattern:
+        raise ValueError("--rename-pattern must not be empty")
+    if "/" in pattern or os.sep in pattern or "\\" in pattern:
+        raise ValueError(
+            "--rename-pattern must not contain a path separator: "
+            f"{pattern!r}"
+        )
+    for field in rename_pattern_fields(pattern):
+        base = field.split("!", 1)[0].split(".", 1)[0].split("[", 1)[0]
+        if base not in RENAME_PATTERN_FIELDS:
+            raise ValueError(
+                "--rename-pattern may only use {name}, {ext}, {date} and "
+                f"{{counter}} — unknown placeholder {{{field}}}"
+            )
+
+
+def apply_rename_pattern(pattern: str, src: Path, counter: int, date: str | None) -> str:
+    """Return the new file name for ``src`` under ``pattern``.
+
+    {name} is the file's stem (without extension), {ext} is its suffix
+    including the dot ("" when there is none), {date} is the file's
+    mtime as YYYY-MM-DD (``date`` must be supplied when the pattern
+    uses it), {counter} is ``counter`` zero-padded to 3 digits.
+    Raises ValueError when the result would be an empty (or "." / "..")
+    file name — there is no safe file to move to then.
+    """
+    values: dict[str, str] = {
+        "name": src.stem,
+        "ext": src.suffix,
+        "counter": f"{counter:03d}",
+    }
+    if date is not None:
+        values["date"] = date
+    new_name = pattern.format(**values)
+    if not new_name or new_name in (".", ".."):
+        raise ValueError(
+            f"--rename-pattern {pattern!r} produces an empty file name "
+            f"for {src.name}; refusing to move it"
+        )
+    return new_name
 
 
 def date_parts(path: Path) -> tuple[str, str]:
@@ -274,6 +368,7 @@ def collect_files(
     exclude_patterns: list[str] | None = None,
     flatten: bool = False,
     by_size: bool = False,
+    skip_paths: set[Path] | frozenset[Path] | None = None,
 ) -> list[Path]:
     """Collect the files to organize (top level, or all levels if recursive).
 
@@ -289,6 +384,9 @@ def collect_files(
     destination folder (so re-runs are no-ops for already-sorted files):
     in category mode that is a category folder, in --by-date mode a
     YYYY/MM date folder. Skipped symlinks are reported once, on stderr.
+    Files in ``skip_paths`` (resolved absolute paths — the undo log
+    itself, when --log points inside the folder) are never collected:
+    the log must stay where --undo will look for it.
 
     With --flatten the collection is different: every file sitting in a
     subfolder at any depth is collected (flattening is inherently
@@ -322,6 +420,14 @@ def collect_files(
         if entry.name.startswith("."):
             continue
         if entry.resolve() == script_path:
+            continue
+        if skip_paths and entry.resolve() in skip_paths:
+            # The undo log itself (a custom --log inside the folder):
+            # moving it into a category folder orphans the log — the
+            # next run writes a fresh log that only knows about the
+            # log file's own move, and --undo can no longer restore
+            # the real files. The default log is a dotfile and was
+            # already skipped above; this covers a non-dotfile --log.
             continue
         rel_parts = entry.relative_to(folder).parts
         # Never touch files inside a hidden directory. In recursive mode
@@ -386,16 +492,6 @@ def collect_files(
     return sorted(files)
 
 
-def renamed_moves(moves: list[tuple[Path, Path]]) -> list[tuple[Path, Path]]:
-    """The moves in ``moves`` whose destination name differs from the source.
-
-    That happens exactly when the no-overwrite rule renamed a file
-    (photo.jpg -> photo-1.jpg) because a file with the same name already
-    sat in the destination folder.
-    """
-    return [(src, dest) for src, dest in moves if dest.name != src.name]
-
-
 def print_rename_report(renamed: list[tuple[Path, Path]], folder: Path) -> None:
     """Print the duplicate-name report: which files were renamed and why."""
     if not renamed:
@@ -408,8 +504,16 @@ def print_rename_report(renamed: list[tuple[Path, Path]], folder: Path) -> None:
 def plan_moves(
     folder: Path, files: list[Path], by_date: bool = False, flatten: bool = False,
     by_extension: bool = False, by_size: bool = False,
-) -> list[tuple[Path, Path]]:
+    rename_pattern: str | None = None,
+) -> tuple[list[tuple[Path, Path]], list[tuple[Path, Path]]]:
     """Map each source file to its destination, applying the no-overwrite rule.
+
+    Returns (moves, collision_renames): ``moves`` is every planned
+    (source, destination) pair, and ``collision_renames`` is the subset
+    whose destination name was changed by the no-overwrite rule
+    (photo.jpg -> photo-1.jpg) because a file with that name already
+    sat in the destination folder. A --rename-pattern rename on its own
+    is NOT a collision rename — the report is only about overwriting.
 
     Category mode (default): <folder>/<category>/<name>.
     --by-date mode: <folder>/YYYY/MM/<name>, from the file's mtime.
@@ -419,17 +523,31 @@ def plan_moves(
     --by-extension adds one level inside the destination folder:
     <folder>/<category>/<ext>/<name> (or <folder>/YYYY/MM/<ext>/<name>
     with --by-date); files with no extension go to "no-extension".
+    --rename-pattern renames each file while it is organized (see
+    apply_rename_pattern): {counter} counts 1-based per destination
+    folder, so two files landing in the same folder get different
+    counters, while the same counter restarts in another folder.
     Files whose mtime cannot be read are skipped with a warning. That
     includes timestamps datetime cannot represent at all (e.g. an
     out-of-range mtime from a bad clock or a copied filesystem, which
     raises ValueError/OverflowError from fromtimestamp, not OSError):
     one weird timestamp must not abort the whole run with a traceback.
     Files whose size cannot be read are skipped the same way.
+    Raises ValueError when --rename-pattern would produce an empty file
+    name for some file — the whole run is refused (exit 2 in main)
+    before anything moves.
     """
     moves: list[tuple[Path, Path]] = []
+    collision_renames: list[tuple[Path, Path]] = []
     # Track destinations claimed within this run, so two sources with the
     # same name landing in the same category don't collide with each other.
     claimed: set[Path] = set()
+    # Per-destination-folder counters for the {counter} placeholder.
+    counters: dict[Path, int] = {}
+    pattern_fields = (
+        rename_pattern_fields(rename_pattern) if rename_pattern is not None else []
+    )
+    needs_date = "date" in pattern_fields
     for src in files:
         if flatten:
             dest_dir = folder
@@ -459,10 +577,33 @@ def plan_moves(
             dest_dir = folder / category_for(src)
         if by_extension and not flatten:
             dest_dir = dest_dir / extension_folder(src)
-        dest = unique_destination(dest_dir / src.name, taken=claimed)
+        new_name = src.name
+        if rename_pattern is not None:
+            counters[dest_dir] = counters.get(dest_dir, 0) + 1
+            date_str: str | None = None
+            if needs_date:
+                try:
+                    date_str = datetime.fromtimestamp(
+                        src.stat().st_mtime
+                    ).strftime("%Y-%m-%d")
+                except (OSError, ValueError, OverflowError) as exc:
+                    print(
+                        f"  warning: skipping {src.name} — "
+                        f"could not read modification time: {exc}",
+                        file=sys.stderr,
+                    )
+                    counters[dest_dir] -= 1
+                    continue
+            new_name = apply_rename_pattern(
+                rename_pattern, src, counters[dest_dir], date_str
+            )
+        intended = dest_dir / new_name
+        dest = unique_destination(intended, taken=claimed)
+        if dest != intended:
+            collision_renames.append((src, dest))
         claimed.add(dest)
         moves.append((src, dest))
-    return moves
+    return moves, collision_renames
 
 
 def dirs_emptied_by_moves(
@@ -678,7 +819,8 @@ def main(argv: list[str] | None = None) -> int:
             "(or, with --by-date, by year/month of modification date; "
             "or, with --by-size, by file size into tiny/small/medium/large; "
             "or, with --flatten, pull files out of subfolders to the "
-            "top level). "
+            "top level). With --rename-pattern, rename each file while "
+            "it is organized ({name}, {ext}, {date}, {counter}). "
             "Dry-run by default; use --apply to actually move files."
         ),
     )
@@ -758,6 +900,18 @@ def main(argv: list[str] | None = None) -> int:
         ),
     )
     parser.add_argument(
+        "--rename-pattern",
+        default=None,
+        metavar="PATTERN",
+        help=(
+            "rename each file while organizing, e.g. "
+            '"{date}_{name}{ext}": {name} is the file stem, {ext} the '
+            "suffix including the dot, {date} the mtime as YYYY-MM-DD, "
+            "{counter} a 1-based counter per destination folder, "
+            "zero-padded to 3 digits; must not contain a path separator"
+        ),
+    )
+    parser.add_argument(
         "--version", action="version",
         version=f"%(prog)s {__version__}",
     )
@@ -796,6 +950,12 @@ def main(argv: list[str] | None = None) -> int:
               "(--flatten pulls files to the top level, leaving no "
               "folder to subdivide by extension)", file=sys.stderr)
         return 2
+    if args.rename_pattern is not None:
+        try:
+            validate_rename_pattern(args.rename_pattern)
+        except ValueError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
 
     only_extensions = allowed_extensions(args.only_images, args.only_docs)
     files = collect_files(
@@ -806,6 +966,7 @@ def main(argv: list[str] | None = None) -> int:
         exclude_patterns=args.exclude,
         flatten=args.flatten,
         by_size=args.by_size,
+        skip_paths={log_path.resolve()},
     )
     if not files:
         if args.flatten:
@@ -828,6 +989,11 @@ def main(argv: list[str] | None = None) -> int:
         print("Sort by size: tiny/ (<100 KiB), small/ (<1 MiB), "
               "medium/ (<10 MiB), large/ (10 MiB and up).")
 
+    if args.rename_pattern is not None:
+        print(f"Rename pattern: {args.rename_pattern} "
+              "({name}=stem, {ext}=suffix, {date}=mtime YYYY-MM-DD, "
+              "{counter}=1-based per destination folder)")
+
     if only_extensions is not None:
         kinds = " and ".join(
             name
@@ -836,10 +1002,18 @@ def main(argv: list[str] | None = None) -> int:
         )
         print(f"Filter: only {kinds} files will be organized.")
 
-    moves = plan_moves(folder, files, by_date=args.by_date,
-                       flatten=args.flatten,
-                       by_extension=args.by_extension,
-                       by_size=args.by_size)
+    try:
+        moves, collision_renames = plan_moves(
+            folder, files, by_date=args.by_date,
+            flatten=args.flatten,
+            by_extension=args.by_extension,
+            by_size=args.by_size,
+            rename_pattern=args.rename_pattern,
+        )
+    except ValueError as exc:
+        # --rename-pattern produced an empty file name for some file.
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
 
     if not args.flatten:
         # A file whose name matches a destination folder ("images")
@@ -866,7 +1040,7 @@ def main(argv: list[str] | None = None) -> int:
         for src, dest in moves:
             print(f"  {src.relative_to(folder)}  ->  {dest.relative_to(folder)}")
         print(f"\n{len(moves)} file(s) would be moved.")
-        print_rename_report(renamed_moves(moves), folder)
+        print_rename_report(collision_renames, folder)
         if args.flatten:
             print_empty_dirs_report(
                 dirs_emptied_by_moves(folder, [src for src, _ in moves]),
@@ -914,7 +1088,13 @@ def main(argv: list[str] | None = None) -> int:
             print(f"Undo log written to {log_path}")
 
     print(f"\n{moved} of {len(moves)} file(s) moved.")
-    print_rename_report(renamed_moves(successful), folder)
+    # Only collision renames among the moves that actually happened
+    # are reported — a --rename-pattern rename on its own is not a
+    # collision, even though it changes the file name.
+    moved_set = set(successful)
+    print_rename_report(
+        [move for move in collision_renames if move in moved_set], folder
+    )
     if args.flatten:
         print_empty_dirs_report(removed_dirs, folder)
     return 0 if moved == len(moves) else 1

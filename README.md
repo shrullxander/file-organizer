@@ -32,6 +32,10 @@ Other safety guarantees:
 - **Never moves symlinks** (see below).
 - **Never moves the script itself**, even if you run it from inside the
   folder you're organizing.
+- **Never moves the undo log itself.** The default log is a dotfile, so
+  it was already skipped — but a custom `--log` inside the folder
+  (e.g. `./mylog.json`) is now left alone too, so a later run cannot
+  organize it away into a category folder and orphan the log.
 - **Never moves files that are already sorted** — files already inside a
   category folder (or, in `--by-date` mode, inside a `YYYY/MM` folder)
   are skipped, so re-running the tool is a no-op. With `--recursive`
@@ -84,6 +88,9 @@ python organize.py /path/to/messy-folder --apply --exclude "*.tmp" --exclude "ba
 
 # Flatten: pull every file out of subfolders to the top level, remove empty dirs
 python organize.py /path/to/messy-folder --apply --flatten
+
+# Rename files while organizing (see below)
+python organize.py /path/to/messy-folder --apply --rename-pattern "{date}_{name}{ext}"
 
 # Undo the last --apply run (moves every file back where it came from)
 python organize.py /path/to/messy-folder --undo
@@ -162,6 +169,48 @@ folder to subdivide by extension.
 python organize.py /path/to/messy-folder --apply --by-extension
 python organize.py /path/to/messy-folder --apply --by-date --by-extension
 ```
+
+## Rename files while organizing (`--rename-pattern`)
+
+`--rename-pattern PATTERN` renames each file as it is organized. The
+pattern is a file name with placeholders:
+
+| Placeholder | Meaning |
+|-------------|---------|
+| `{name}`    | the file's stem (without extension) |
+| `{ext}`     | the suffix including the dot (`".jpg"`, or `""` when there is none) |
+| `{date}`    | the file's mtime as `YYYY-MM-DD` (local time) |
+| `{counter}` | a 1-based counter **per destination folder**, zero-padded to 3 digits (`001`, `002`, …) |
+
+```bash
+python organize.py /path/to/messy-folder --apply --rename-pattern "{date}_{name}{ext}"
+python organize.py /path/to/messy-folder --apply --rename-pattern "{counter}_{name}{ext}"
+```
+
+`{date}_{name}{ext}` turns `photo.jpg` (modified 2024-03-15) into
+`2024-03-15_photo.jpg`. The counter restarts in each destination
+folder, so two docs get `001_` and `002_` in `docs/` while an image
+still gets `001_` in `images/`.
+
+How it composes with the other options:
+
+- **`--by-date` / `--by-size` / `--by-extension` / `--recursive` /
+  `--exclude` / `--flatten` / dry-run**: all compose. The dry-run plan
+  shows the new names, so you can check them before applying.
+- **Collisions**: two files that rename to the same name in the same
+  destination folder still get the numeric-suffix treatment
+  (`2024-03-15.jpg` → `2024-03-15-1.jpg`) and are listed in the
+  "Renamed to avoid overwriting" report. A pattern rename on its own
+  is *not* listed there — that report is only about overwriting.
+- **`--undo`**: the undo log records the real destination paths, so
+  `--undo` restores the original names.
+- **Rejected patterns** (exit 2, before anything moves): a pattern
+  containing a path separator (`sub/{name}{ext}`), an unknown
+  placeholder (`{foo}`), an empty pattern, or one that would produce
+  an empty file name for some file (`{ext}` for a file with no
+  extension). A file whose mtime cannot be read is skipped with a
+  warning when the pattern uses `{date}`, exactly like `--by-date`
+  mode.
 
 ## Filter by kind (`--only-images` / `--only-docs`)
 

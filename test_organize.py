@@ -20,7 +20,10 @@ missing after the --apply run used to be silently dropped from the log
 instead of kept for a later --undo retry), --by-size (tiny/small/medium/
 large buckets), and the blocker-ordering bug (a file named like a
 destination folder used to fail the files sorting before it instead of
-moving away first).
+moving away first), --rename-pattern (rename files while organizing,
+with {name}/{ext}/{date}/{counter} placeholders), and the custom-log
+bug (a --log file inside the folder used to be moved into a category
+folder on the next run, orphaning the undo log).
 """
 
 from __future__ import annotations
@@ -1054,6 +1057,274 @@ class OrganizeTestCase(unittest.TestCase):
             str(expected_date_dir(blocker) / "2024"),
             "2024/03/aaa.jpg", ".organize-undo.json",
         })
+
+    # -- --rename-pattern ------------------------------------------------
+    #
+    # --rename-pattern PATTERN renames each file while it is organized:
+    # {name} is the stem, {ext} the suffix including the dot, {date}
+    # the mtime as YYYY-MM-DD, {counter} a 1-based counter per
+    # destination folder, zero-padded to 3 digits.
+
+    def expected_date_str(self, path: Path) -> str:
+        return datetime.fromtimestamp(path.stat().st_mtime).strftime("%Y-%m-%d")
+
+    def test_rename_pattern_basic(self) -> None:
+        photo = self.make_file("photo.jpg")
+        set_mtime(photo, 2024, 3)
+        report = self.make_file("report.pdf")
+        set_mtime(report, 2024, 3)
+        code, _, _ = self.run_main(
+            self.folder, "--apply", "--rename-pattern", "{date}_{name}{ext}"
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(self.tree(), {
+            "images/2024-03-15_photo.jpg",
+            "docs/2024-03-15_report.pdf",
+            ".organize-undo.json",
+        })
+
+    def test_rename_pattern_counter_is_per_destination_folder(self) -> None:
+        # Two docs land in docs/ (counters 001, 002) while the image
+        # lands in images/ and restarts at 001 — the counter counts
+        # per destination folder, not per run.
+        self.make_file("a.txt")
+        self.make_file("b.txt")
+        self.make_file("c.jpg")
+        code, _, _ = self.run_main(
+            self.folder, "--apply", "--rename-pattern", "{counter}_{name}{ext}"
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(self.tree(), {
+            "docs/001_a.txt", "docs/002_b.txt",
+            "images/001_c.jpg", ".organize-undo.json",
+        })
+
+    def test_rename_pattern_counter_zero_padded_to_3(self) -> None:
+        self.assertEqual(
+            organize.apply_rename_pattern(
+                "{counter}_{name}{ext}", Path("a.jpg"), 7, None
+            ),
+            "007_a.jpg",
+        )
+        self.assertEqual(
+            organize.apply_rename_pattern(
+                "{counter}_{name}{ext}", Path("a.jpg"), 123, None
+            ),
+            "123_a.jpg",
+        )
+
+    def test_rename_pattern_dry_run_shows_new_names(self) -> None:
+        photo = self.make_file("photo.jpg")
+        set_mtime(photo, 2024, 3)
+        code, out, _ = self.run_main(
+            self.folder, "--rename-pattern", "{date}_{name}{ext}"
+        )
+        self.assertEqual(code, 0, out)
+        self.assertIn("photo.jpg  ->  images/2024-03-15_photo.jpg", out)
+        self.assertIn("1 file(s) would be moved", out)
+        self.assertEqual(self.tree(), {"photo.jpg"})
+
+    def test_rename_pattern_undo_restores_original_names(self) -> None:
+        self.make_file("photo.jpg")
+        self.make_file("report.pdf")
+        self.run_main(
+            self.folder, "--apply", "--rename-pattern", "{name}_new{ext}"
+        )
+        self.assertEqual(self.tree(), {
+            "images/photo_new.jpg", "docs/report_new.pdf",
+            ".organize-undo.json",
+        })
+        code, _, _ = self.run_main(self.folder, "--undo")
+        self.assertEqual(code, 0)
+        self.assertEqual(self.tree(), {"photo.jpg", "report.pdf"})
+        self.assertFalse((self.folder / ".organize-undo.json").exists())
+
+    def test_rename_pattern_collision_gets_numeric_suffix(self) -> None:
+        # Both jpgs rename to the same name (same date, same ext, no
+        # counter in the pattern): the second still gets the
+        # no-overwrite suffix, and the rename report lists it.
+        a = self.make_file("a.jpg")
+        set_mtime(a, 2024, 3)
+        b = self.make_file("b.jpg")
+        set_mtime(b, 2024, 3)
+        code, out, _ = self.run_main(
+            self.folder, "--apply", "--rename-pattern", "{date}{ext}"
+        )
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.tree(), {
+            "images/2024-03-15.jpg", "images/2024-03-15-1.jpg",
+            ".organize-undo.json",
+        })
+        self.assertIn("Renamed to avoid overwriting (1):", out)
+        self.assertIn("b.jpg  ->  images/2024-03-15-1.jpg", out)
+
+    def test_rename_pattern_alone_is_not_a_collision_rename(self) -> None:
+        # A pattern rename changes the file name on purpose — it must
+        # NOT be reported as "renamed to avoid overwriting".
+        self.make_file("photo.jpg")
+        code, out, _ = self.run_main(
+            self.folder, "--apply", "--rename-pattern", "{name}_new{ext}"
+        )
+        self.assertEqual(code, 0, out)
+        self.assertNotIn("Renamed to avoid overwriting", out)
+        self.assertEqual(self.tree(), {"images/photo_new.jpg",
+                                       ".organize-undo.json"})
+
+    def test_rename_pattern_rejects_path_separator(self) -> None:
+        self.make_file("photo.jpg")
+        code, _, err = self.run_main(
+            self.folder, "--apply", "--rename-pattern", "sub/{name}{ext}"
+        )
+        self.assertEqual(code, 2)
+        self.assertIn("must not contain a path separator", err)
+        self.assertEqual(self.tree(), {"photo.jpg"})
+
+    def test_rename_pattern_rejects_unknown_placeholder(self) -> None:
+        self.make_file("photo.jpg")
+        code, _, err = self.run_main(
+            self.folder, "--apply", "--rename-pattern", "{foo}_{name}{ext}"
+        )
+        self.assertEqual(code, 2)
+        self.assertIn("unknown placeholder", err)
+        self.assertEqual(self.tree(), {"photo.jpg"})
+
+    def test_rename_pattern_rejects_empty_pattern(self) -> None:
+        self.make_file("photo.jpg")
+        code, _, err = self.run_main(
+            self.folder, "--apply", "--rename-pattern", ""
+        )
+        self.assertEqual(code, 2)
+        self.assertIn("must not be empty", err)
+        self.assertEqual(self.tree(), {"photo.jpg"})
+
+    def test_rename_pattern_rejects_empty_result_name(self) -> None:
+        # "{ext}" is empty for a file with no extension — the whole
+        # run is refused (exit 2) before anything moves.
+        self.make_file("README")
+        self.make_file("a.jpg")
+        code, _, err = self.run_main(
+            self.folder, "--apply", "--rename-pattern", "{ext}"
+        )
+        self.assertEqual(code, 2)
+        self.assertIn("empty file name", err)
+        self.assertEqual(self.tree(), {"README", "a.jpg"})
+
+    def test_rename_pattern_composes_with_by_date_exclude_recursive(self) -> None:
+        a = self.make_file("sub/a.jpg")
+        set_mtime(a, 2024, 3)
+        b = self.make_file("sub/b.jpg")
+        set_mtime(b, 2024, 3)
+        keep = self.make_file("sub/keep.tmp")
+        set_mtime(keep, 2024, 3)
+        code, _, _ = self.run_main(
+            self.folder, "--apply", "--by-date", "--recursive",
+            "--exclude", "*.tmp",
+            "--rename-pattern", "{counter}_{name}{ext}",
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(self.tree(), {
+            "2024/03/001_a.jpg", "2024/03/002_b.jpg",
+            "sub/keep.tmp", ".organize-undo.json",
+        })
+
+    def test_rename_pattern_with_by_extension(self) -> None:
+        self.make_file("a.jpg")
+        self.make_file("b.png")
+        code, _, _ = self.run_main(
+            self.folder, "--apply", "--by-extension",
+            "--rename-pattern", "{counter}_{name}{ext}",
+        )
+        self.assertEqual(code, 0)
+        # The counter restarts per destination folder — jpg/ and png/
+        # are different folders, so both start at 001.
+        self.assertEqual(self.tree(), {
+            "images/jpg/001_a.jpg", "images/png/001_b.png",
+            ".organize-undo.json",
+        })
+
+    def test_rename_pattern_with_by_size(self) -> None:
+        self.make_sized_file("a.jpg", 50)
+        code, _, _ = self.run_main(
+            self.folder, "--apply", "--by-size",
+            "--rename-pattern", "tiny-{name}{ext}",
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(self.tree(), {"tiny/tiny-a.jpg", ".organize-undo.json"})
+
+    def test_rename_pattern_with_flatten(self) -> None:
+        self.make_file("sub/photo.jpg")
+        self.make_file("top.txt")
+        code, _, _ = self.run_main(
+            self.folder, "--apply", "--flatten",
+            "--rename-pattern", "{name}_flat{ext}",
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(self.tree(), {"photo_flat.jpg", "top.txt",
+                                       ".organize-undo.json"})
+        self.assertEqual(self.dirs(), set())
+        code, _, _ = self.run_main(self.folder, "--undo")
+        self.assertEqual(code, 0)
+        self.assertEqual(self.tree(), {"sub/photo.jpg", "top.txt"})
+
+    def test_rename_pattern_skips_file_with_unreadable_mtime(self) -> None:
+        weird = self.make_file("weird.jpg")
+        os.utime(weird, (10**15, 10**15))  # mtime datetime can't represent
+        good = self.make_file("photo.jpg")
+        set_mtime(good, 2024, 3)
+        code, out, err = self.run_main(
+            self.folder, "--apply", "--rename-pattern", "{date}_{name}{ext}"
+        )
+        self.assertEqual(code, 0, out + err)
+        self.assertNotIn("Traceback", err)
+        self.assertIn("warning: skipping weird.jpg", err)
+        self.assertEqual(self.tree(), {
+            "weird.jpg", "images/2024-03-15_photo.jpg", ".organize-undo.json",
+        })
+
+    def test_rename_pattern_validate_unit(self) -> None:
+        organize.validate_rename_pattern("{date}_{name}{ext}")
+        organize.validate_rename_pattern("{counter}")
+        organize.validate_rename_pattern("fixed-name.txt")
+        with self.assertRaises(ValueError):
+            organize.validate_rename_pattern("a/b")
+        with self.assertRaises(ValueError):
+            organize.validate_rename_pattern("{nope}")
+        with self.assertRaises(ValueError):
+            organize.validate_rename_pattern("{name")
+
+    # -- custom undo log inside the folder (bug fix) --------------------
+    #
+    # The default undo log is a dotfile, so the organizer never tried
+    # to move it — but a custom --log pointing inside the folder to a
+    # non-dotfile name (./mylog.json) was collected like any other
+    # file: the next run moved it into a category folder and wrote a
+    # fresh log that only knew about the log file's own move, so
+    # --undo could no longer restore the real files. The log path is
+    # now skipped during collection, wherever it points inside the
+    # folder.
+
+    def test_custom_log_inside_folder_is_never_moved(self) -> None:
+        self.make_file("a.jpg")
+        self.make_file("b.pdf")
+        log = self.folder / "mylog.json"
+        code, _, _ = self.run_main(
+            self.folder, "--apply", "--log", str(log)
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(self.tree(), {"images/a.jpg", "docs/b.pdf", "mylog.json"})
+        # A second run must leave the log exactly where it is — not
+        # organize it away into code/ — and report nothing to do.
+        code, out, _ = self.run_main(
+            self.folder, "--apply", "--log", str(log)
+        )
+        self.assertEqual(code, 0, out)
+        self.assertIn("Nothing to organize", out)
+        self.assertTrue(log.exists())
+        self.assertEqual(self.tree(), {"images/a.jpg", "docs/b.pdf", "mylog.json"})
+        # And --undo still restores from the log that stayed in place.
+        code, _, _ = self.run_main(self.folder, "--undo", "--log", str(log))
+        self.assertEqual(code, 0)
+        self.assertEqual(self.tree(), {"a.jpg", "b.pdf"})
 
 
 if __name__ == "__main__":
