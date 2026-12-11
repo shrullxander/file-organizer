@@ -23,7 +23,11 @@ destination folder used to fail the files sorting before it instead of
 moving away first), --rename-pattern (rename files while organizing,
 with {name}/{ext}/{date}/{counter} placeholders), and the custom-log
 bug (a --log file inside the folder used to be moved into a category
-folder on the next run, orphaning the undo log).
+folder on the next run, orphaning the undo log), --min-size (only
+organize files at or above a minimum size), and the rename-pattern
+bug (a pattern with a format spec or conversion, e.g. {counter:03d},
+used to fail later with a cryptic "Unknown format code" error instead
+of a clear rejection up front).
 """
 
 from __future__ import annotations
@@ -1325,6 +1329,191 @@ class OrganizeTestCase(unittest.TestCase):
         code, _, _ = self.run_main(self.folder, "--undo", "--log", str(log))
         self.assertEqual(code, 0)
         self.assertEqual(self.tree(), {"a.jpg", "b.pdf"})
+
+
+    # -- --min-size ------------------------------------------------------
+    #
+    # --min-size SIZE only organizes files at or above a minimum size
+    # (e.g. 10KB); smaller files are left exactly where they are. The
+    # size is a number with an optional 1024-based suffix (B, K/KB,
+    # M/MB, G/GB, T/TB, case-insensitive); a bare number is bytes and
+    # decimals are allowed ("1.5MB").
+
+    def test_parse_size_unit(self) -> None:
+        self.assertEqual(organize.parse_size("500"), 500)
+        self.assertEqual(organize.parse_size("0"), 0)
+        self.assertEqual(organize.parse_size("10KB"), 10 * 1024)
+        self.assertEqual(organize.parse_size("10kb"), 10 * 1024)
+        self.assertEqual(organize.parse_size("10K"), 10 * 1024)
+        self.assertEqual(organize.parse_size("1MB"), 1024 * 1024)
+        self.assertEqual(organize.parse_size("1.5MB"), int(1.5 * 1024 * 1024))
+        self.assertEqual(organize.parse_size("2GB"), 2 * 1024 ** 3)
+        self.assertEqual(organize.parse_size("1TB"), 1024 ** 4)
+        self.assertEqual(organize.parse_size(" 10KB "), 10 * 1024)
+        self.assertEqual(organize.parse_size("10 KB"), 10 * 1024)
+
+    def test_parse_size_rejects_invalid(self) -> None:
+        for bad in ("", "abc", "KB", "10XB", "-5KB", "1.2.3MB",
+                    "10 KB extra", "1e3KB", "10.5.2KB"):
+            with self.assertRaises(ValueError, msg=bad):
+                organize.parse_size(bad)
+
+    def test_format_size_unit(self) -> None:
+        self.assertEqual(organize.format_size(0), "0 B")
+        self.assertEqual(organize.format_size(500), "500 B")
+        self.assertEqual(organize.format_size(1024), "1 KiB")
+        self.assertEqual(organize.format_size(10 * 1024), "10 KiB")
+        self.assertEqual(organize.format_size(int(1.5 * 1024)), "1.5 KiB")
+        self.assertEqual(organize.format_size(1024 * 1024), "1 MiB")
+        self.assertEqual(organize.format_size(2 * 1024 ** 3), "2 GiB")
+
+    def test_min_size_basic(self) -> None:
+        self.make_sized_file("small.jpg", 100)
+        self.make_sized_file("big.jpg", 20 * 1024)
+        self.make_sized_file("huge.pdf", 2 * 1024 * 1024)
+        code, out, _ = self.run_main(
+            self.folder, "--apply", "--min-size", "10KB"
+        )
+        self.assertEqual(code, 0, out)
+        self.assertIn("Minimum size: 10 KiB", out)
+        self.assertEqual(self.tree(), {
+            "small.jpg", "images/big.jpg", "docs/huge.pdf",
+            ".organize-undo.json",
+        })
+        log = json.loads((self.folder / ".organize-undo.json").read_text())
+        self.assertEqual(len(log["moves"]), 2)  # small.jpg not logged
+
+    def test_min_size_boundary_equal_is_organized(self) -> None:
+        # At or above the minimum: a file of exactly the minimum size
+        # is organized, one byte below it is not.
+        self.make_sized_file("exact.jpg", 10 * 1024)
+        self.make_sized_file("under.jpg", 10 * 1024 - 1)
+        code, _, _ = self.run_main(
+            self.folder, "--apply", "--min-size", "10KB"
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(self.tree(), {
+            "images/exact.jpg", "under.jpg", ".organize-undo.json",
+        })
+
+    def test_min_size_dry_run_lists_only_big_files(self) -> None:
+        self.make_sized_file("small.jpg", 100)
+        self.make_sized_file("big.jpg", 20 * 1024)
+        code, out, _ = self.run_main(self.folder, "--min-size", "10KB")
+        self.assertEqual(code, 0, out)
+        self.assertIn("big.jpg  ->  images/big.jpg", out)
+        self.assertNotIn("small.jpg", out)
+        self.assertIn("1 file(s) would be moved", out)
+        self.assertEqual(self.tree(), {"small.jpg", "big.jpg"})
+
+    def test_min_size_with_by_date(self) -> None:
+        small = self.make_sized_file("small.jpg", 100)
+        set_mtime(small, 2024, 3)
+        big = self.make_sized_file("big.jpg", 20 * 1024)
+        set_mtime(big, 2024, 3)
+        code, _, _ = self.run_main(
+            self.folder, "--apply", "--by-date", "--min-size", "10KB"
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(self.tree(), {
+            "small.jpg", "2024/03/big.jpg", ".organize-undo.json",
+        })
+
+    def test_min_size_with_flatten(self) -> None:
+        self.make_sized_file("sub/small.jpg", 100)
+        self.make_sized_file("sub/big.jpg", 20 * 1024)
+        code, _, _ = self.run_main(
+            self.folder, "--apply", "--flatten", "--min-size", "10KB"
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(self.tree(), {
+            "sub/small.jpg", "big.jpg", ".organize-undo.json",
+        })
+        # sub/ still holds the small file, so it is kept.
+        self.assertEqual(self.dirs(), {"sub"})
+
+    def test_min_size_with_by_size(self) -> None:
+        # The filter decides *which* files are organized, --by-size
+        # decides *where* they go.
+        self.make_sized_file("small.jpg", 100)
+        self.make_sized_file("medium.mp4", 2 * 1024 * 1024)
+        code, _, _ = self.run_main(
+            self.folder, "--apply", "--by-size", "--min-size", "1MB"
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(self.tree(), {
+            "small.jpg", "medium/medium.mp4", ".organize-undo.json",
+        })
+
+    def test_min_size_undo_restores(self) -> None:
+        self.make_sized_file("small.jpg", 100)
+        self.make_sized_file("big.jpg", 20 * 1024)
+        self.run_main(self.folder, "--apply", "--min-size", "10KB")
+        code, _, _ = self.run_main(self.folder, "--undo")
+        self.assertEqual(code, 0)
+        self.assertEqual(self.tree(), {"small.jpg", "big.jpg"})
+
+    def test_min_size_all_below_is_noop(self) -> None:
+        self.make_sized_file("small.jpg", 100)
+        self.make_sized_file("tiny.txt", 10)
+        code, out, _ = self.run_main(
+            self.folder, "--apply", "--min-size", "10KB"
+        )
+        self.assertEqual(code, 0, out)
+        self.assertIn("Nothing to organize", out)
+        self.assertEqual(self.tree(), {"small.jpg", "tiny.txt"})
+        self.assertFalse((self.folder / ".organize-undo.json").exists())
+
+    def test_min_size_invalid_exits_2(self) -> None:
+        self.make_file("photo.jpg")
+        code, _, err = self.run_main(
+            self.folder, "--apply", "--min-size", "10XB"
+        )
+        self.assertEqual(code, 2)
+        self.assertIn("--min-size must be a size like", err)
+        self.assertEqual(self.tree(), {"photo.jpg"})
+
+    # -- --rename-pattern rejects format specs / conversions (bug fix) --
+    #
+    # {counter} is already zero-padded to 3 digits and the other
+    # placeholders take no formatting, so a pattern like
+    # "{counter:03d}_{name}{ext}" is not a usable pattern at all. Before
+    # the fix it slipped past validation and failed later in
+    # plan_moves() with a cryptic "Unknown format code 'd' for object
+    # of type 'str'" — the user was told nothing about the pattern
+    # being the problem. It is now rejected up front with a clear
+    # error, like the other rejected patterns.
+
+    def test_rename_pattern_rejects_format_spec(self) -> None:
+        self.make_file("photo.jpg")
+        code, _, err = self.run_main(
+            self.folder, "--apply",
+            "--rename-pattern", "{counter:03d}_{name}{ext}",
+        )
+        self.assertEqual(code, 2)
+        self.assertIn("does not support format specs", err)
+        self.assertNotIn("Unknown format code", err)
+        self.assertEqual(self.tree(), {"photo.jpg"})
+
+    def test_rename_pattern_rejects_conversion(self) -> None:
+        self.make_file("photo.jpg")
+        code, _, err = self.run_main(
+            self.folder, "--apply", "--rename-pattern", "{name!r}{ext}"
+        )
+        self.assertEqual(code, 2)
+        self.assertIn("does not support conversions", err)
+        self.assertEqual(self.tree(), {"photo.jpg"})
+
+    def test_rename_pattern_validate_rejects_spec_and_conversion(self) -> None:
+        with self.assertRaises(ValueError):
+            organize.validate_rename_pattern("{counter:03d}_{name}{ext}")
+        with self.assertRaises(ValueError):
+            organize.validate_rename_pattern("{name!r}{ext}")
+        with self.assertRaises(ValueError):
+            organize.validate_rename_pattern("{date:%Y}_{name}{ext}")
+        # Plain placeholders still validate fine.
+        organize.validate_rename_pattern("{date}_{name}{ext}")
+        organize.validate_rename_pattern("{counter}_{name}{ext}")
 
 
 if __name__ == "__main__":

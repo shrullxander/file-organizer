@@ -92,6 +92,9 @@ python organize.py /path/to/messy-folder --apply --flatten
 # Rename files while organizing (see below)
 python organize.py /path/to/messy-folder --apply --rename-pattern "{date}_{name}{ext}"
 
+# Only organize files 10 KiB or larger (see below)
+python organize.py /path/to/messy-folder --apply --min-size 10KB
+
 # Undo the last --apply run (moves every file back where it came from)
 python organize.py /path/to/messy-folder --undo
 
@@ -242,6 +245,31 @@ python organize.py /path/to/messy-folder --apply --only-images
 python organize.py /path/to/messy-folder --apply --by-date --only-docs
 python organize.py /path/to/messy-folder --only-images --only-docs
 ```
+
+## Minimum file size (`--min-size`)
+
+`--min-size SIZE` only organizes files at or above a minimum size —
+everything smaller is left exactly where it is. The size is a number
+with an optional suffix: `B`, `K`/`KB`, `M`/`MB`, `G`/`GB`, `T`/`TB`
+(case-insensitive, 1024-based like the `--by-size` buckets); a bare
+number is bytes, and decimals are allowed (`1.5MB`).
+
+```bash
+python organize.py /path/to/messy-folder --apply --min-size 10KB
+python organize.py /path/to/messy-folder --apply --min-size 1.5MB
+python organize.py /path/to/messy-folder --apply --min-size 500
+python organize.py /path/to/messy-folder --apply --by-date --min-size 1MB
+python organize.py /path/to/messy-folder --apply --flatten --min-size 10KB
+```
+
+A file of exactly the minimum size is organized (the bound is "at or
+above"). It composes with every sort mode (`--by-date`, `--by-size`,
+`--by-extension`), `--recursive`, `--exclude`, the `--only-*` filters,
+`--flatten`, `--rename-pattern`, and dry-run — the dry-run plan lists
+only the files that would actually move. Like the other filters,
+`--min-size` is ignored with `--undo`: undo reverses whatever the
+logged `--apply` run actually moved. An unparseable size (`--min-size
+10XB`) is rejected with a clear error (exit 2) before anything moves.
 
 ## Exclude files (`--exclude`)
 

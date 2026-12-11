@@ -45,6 +45,7 @@ Usage:
     python organize.py <folder> --apply --flatten       # pull files out of subfolders to the root
     python organize.py <folder> --apply --rename-pattern "{date}_{name}{ext}"
     # rename files while organizing (see --rename-pattern below)
+    python organize.py <folder> --apply --min-size 10KB  # only files 10 KiB and up
 
 --flatten moves every file sitting in a subfolder (at any depth) up to
 the folder's top level, renaming on collision exactly like the category
@@ -123,7 +124,22 @@ unknown placeholder, or one that would produce an empty file name
 for some file (e.g. "{ext}" for a file with no extension) is rejected
 with a clear error (exit 2) before anything moves. A file whose mtime
 cannot be read is skipped with a warning when the pattern uses
-{date}, exactly like --by-date mode.
+{date}, exactly like --by-date mode. Format specs and conversions
+({counter:03d}, {name!r}) are rejected too: {counter} is already
+zero-padded, and the other placeholders take no formatting — a
+pattern that used them used to fail later with a cryptic
+"Unknown format code" error instead of a clear one.
+
+--min-size SIZE only organizes files at or above a minimum size, e.g.
+--min-size 10KB leaves every file under 10 KiB exactly where it is.
+The size is a number with an optional suffix — B, K/KB, M/MB, G/GB,
+T/TB (case-insensitive, 1024-based like the --by-size buckets); a bare
+number is bytes, and decimals are allowed ("1.5MB"). It composes with
+every sort mode (--by-date, --by-size, --by-extension), --recursive,
+--exclude, the --only-* filters, --flatten, --rename-pattern and
+dry-run; with --undo it is ignored, like the other filters, because
+undo reverses whatever the log records. An unparseable size is
+rejected with a clear error (exit 2) before anything moves.
 
 Every --apply run records its moves in <folder>/.organize-undo.json
 (or the path given with --log). --undo reads that log and moves each
@@ -136,13 +152,14 @@ import argparse
 import fnmatch
 import json
 import os
+import re
 import shutil
 import string
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
-__version__ = "1.9.0"
+__version__ = "1.10.0"
 
 # Extension -> category. Extensions are matched case-insensitively.
 CATEGORIES: dict[str, set[str]] = {
@@ -220,7 +237,13 @@ def validate_rename_pattern(pattern: str) -> None:
     used: it must not be empty, must not contain a path separator (a
     renamed file must stay a plain file name, never a path into another
     folder), and may only use the placeholders {name}, {ext}, {date}
-    and {counter}. Whether the pattern produces an empty file name for
+    and {counter}. Format specs and conversions ({counter:03d},
+    {name!r}) are rejected too: {counter} is already zero-padded to 3
+    digits and the other placeholders take no formatting, so a pattern
+    that used them used to slip past this check and fail later in
+    plan_moves() with a cryptic "Unknown format code 'd' for object
+    of type 'str'" — the user was told nothing about the pattern being
+    the problem. Whether the pattern produces an empty file name for
     a particular file (e.g. "{ext}" for a file with no extension) can
     only be known per file, so that check lives in plan_moves().
     """
@@ -231,6 +254,25 @@ def validate_rename_pattern(pattern: str) -> None:
             "--rename-pattern must not contain a path separator: "
             f"{pattern!r}"
         )
+    try:
+        parsed = list(string.Formatter().parse(pattern))
+    except ValueError as exc:
+        raise ValueError(f"--rename-pattern is not a valid pattern: {exc}") from exc
+    for _lit, field, spec, conv in parsed:
+        if field is None:
+            continue
+        if conv is not None:
+            raise ValueError(
+                "--rename-pattern does not support conversions like "
+                f"{{name!{conv}}} — use plain {{name}}, {{ext}}, {{date}} "
+                "and {counter}"
+            )
+        if spec:
+            raise ValueError(
+                "--rename-pattern does not support format specs like "
+                f"{{{field}:{spec}}} — {{counter}} is already zero-padded "
+                "to 3 digits, and the other placeholders take no formatting"
+            )
     for field in rename_pattern_fields(pattern):
         base = field.split("!", 1)[0].split(".", 1)[0].split("[", 1)[0]
         if base not in RENAME_PATTERN_FIELDS:
@@ -309,6 +351,54 @@ def size_bucket(path: Path) -> str:
     return SIZE_BUCKET_LARGE
 
 
+# Suffixes for --min-size values, 1024-based like the --by-size buckets.
+SIZE_SUFFIXES: dict[str, int] = {
+    "": 1, "B": 1,
+    "K": 1024, "KB": 1024,
+    "M": 1024 ** 2, "MB": 1024 ** 2,
+    "G": 1024 ** 3, "GB": 1024 ** 3,
+    "T": 1024 ** 4, "TB": 1024 ** 4,
+}
+_SIZE_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*([A-Za-z]{0,2})\s*$")
+
+
+def parse_size(text: str) -> int:
+    """Parse a --min-size value into bytes.
+
+    A number with an optional suffix — B, K/KB, M/MB, G/GB, T/TB,
+    case-insensitive; a bare number is bytes, and decimals are allowed
+    ("1.5MB" is 1.5 MiB). Suffixes are 1024-based, matching the
+    --by-size buckets. Raises ValueError on anything unparseable.
+    """
+    match = _SIZE_RE.match(text)
+    if match is None:
+        raise ValueError(
+            "--min-size must be a size like 10KB, 1MB or 500 (bytes): "
+            f"{text!r}"
+        )
+    number, suffix = match.groups()
+    multiplier = SIZE_SUFFIXES.get(suffix.upper())
+    if multiplier is None:
+        raise ValueError(
+            "--min-size must be a size like 10KB, 1MB or 500 (bytes) — "
+            f"unknown suffix {suffix!r} in {text!r}"
+        )
+    return int(float(number) * multiplier)
+
+
+def format_size(size: int) -> str:
+    """Human-readable size, e.g. 500 -> "500 B", 10240 -> "10 KiB"."""
+    for unit, multiplier in (
+        ("TiB", 1024 ** 4), ("GiB", 1024 ** 3),
+        ("MiB", 1024 ** 2), ("KiB", 1024),
+    ):
+        if size >= multiplier:
+            value = size / multiplier
+            text = f"{value:.1f}".rstrip("0").rstrip(".")
+            return f"{text} {unit}"
+    return f"{size} B"
+
+
 def unique_destination(dest: Path, taken: set[Path] | frozenset[Path] = frozenset()) -> Path:
     """Return a destination path that does not overwrite an existing file.
 
@@ -369,6 +459,7 @@ def collect_files(
     flatten: bool = False,
     by_size: bool = False,
     skip_paths: set[Path] | frozenset[Path] | None = None,
+    min_size: int | None = None,
 ) -> list[Path]:
     """Collect the files to organize (top level, or all levels if recursive).
 
@@ -383,7 +474,8 @@ def collect_files(
     matching an --exclude glob pattern, and files already inside a
     destination folder (so re-runs are no-ops for already-sorted files):
     in category mode that is a category folder, in --by-date mode a
-    YYYY/MM date folder. Skipped symlinks are reported once, on stderr.
+    YYYY/MM date folder. Files smaller than ``min_size`` (--min-size)
+    are left alone too. Skipped symlinks are reported once, on stderr.
     Files in ``skip_paths`` (resolved absolute paths — the undo log
     itself, when --log points inside the folder) are never collected:
     the log must stay where --undo will look for it.
@@ -445,6 +537,22 @@ def collect_files(
             continue
         if exclude_patterns and matches_exclude(entry, folder, exclude_patterns):
             continue
+        if min_size is not None:
+            # Only organize files at or above the minimum size; smaller
+            # files are left exactly where they are. A file whose size
+            # cannot be read is skipped with a warning instead of
+            # aborting the run.
+            try:
+                size = entry.stat().st_size
+            except OSError as exc:
+                print(
+                    f"  warning: skipping {entry.name} — "
+                    f"could not read file size: {exc}",
+                    file=sys.stderr,
+                )
+                continue
+            if size < min_size:
+                continue
         # Skip files already sitting in a destination folder so re-runs
         # are idempotent. A destination folder is a DIRECT child of the
         # target folder, but the file itself may sit deeper inside it
@@ -912,6 +1020,17 @@ def main(argv: list[str] | None = None) -> int:
         ),
     )
     parser.add_argument(
+        "--min-size",
+        default=None,
+        metavar="SIZE",
+        help=(
+            "only organize files at or above this size, e.g. 10KB, 1MB "
+            "or 500 (bytes); suffixes B, K/KB, M/MB, G/GB, T/TB are "
+            "1024-based, decimals allowed (1.5MB); smaller files are "
+            "left alone"
+        ),
+    )
+    parser.add_argument(
         "--version", action="version",
         version=f"%(prog)s {__version__}",
     )
@@ -956,6 +1075,13 @@ def main(argv: list[str] | None = None) -> int:
         except ValueError as exc:
             print(f"error: {exc}", file=sys.stderr)
             return 2
+    min_size: int | None = None
+    if args.min_size is not None:
+        try:
+            min_size = parse_size(args.min_size)
+        except ValueError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
 
     only_extensions = allowed_extensions(args.only_images, args.only_docs)
     files = collect_files(
@@ -967,6 +1093,7 @@ def main(argv: list[str] | None = None) -> int:
         flatten=args.flatten,
         by_size=args.by_size,
         skip_paths={log_path.resolve()},
+        min_size=min_size,
     )
     if not files:
         if args.flatten:
@@ -1001,6 +1128,10 @@ def main(argv: list[str] | None = None) -> int:
             if flag
         )
         print(f"Filter: only {kinds} files will be organized.")
+
+    if min_size is not None:
+        print(f"Minimum size: {format_size(min_size)} — files smaller "
+              f"than this are left alone.")
 
     try:
         moves, collision_renames = plan_moves(
