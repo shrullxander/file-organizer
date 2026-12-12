@@ -27,7 +27,10 @@ folder on the next run, orphaning the undo log), --min-size (only
 organize files at or above a minimum size), and the rename-pattern
 bug (a pattern with a format spec or conversion, e.g. {counter:03d},
 used to fail later with a cryptic "Unknown format code" error instead
-of a clear rejection up front).
+of a clear rejection up front), --copy (copy into categories, keep
+originals; undo deletes the copies, never the originals), and the
+rename-pattern attribute/index bug ({name.upper} used to produce a
+garbage file name and {name[100]} crashed with IndexError).
 """
 
 from __future__ import annotations
@@ -1514,6 +1517,161 @@ class OrganizeTestCase(unittest.TestCase):
         # Plain placeholders still validate fine.
         organize.validate_rename_pattern("{date}_{name}{ext}")
         organize.validate_rename_pattern("{counter}_{name}{ext}")
+
+
+    # -- --copy mode ----------------------------------------------------
+    #
+    # Copy instead of move: originals stay, copies land in the
+    # destination folders, and the undo log records action="copy" so
+    # --undo DELETES the copies instead of moving them back over the
+    # originals that never left.
+
+    def test_copy_keeps_originals(self) -> None:
+        self.make_file("photo.jpg", "img")
+        self.make_file("notes.txt", "doc")
+        code, out, _ = self.run_main(self.folder, "--apply", "--copy")
+        self.assertEqual(code, 0, out)
+        self.assertIn("2 of 2 file(s) copied.", out)
+        self.assertEqual(
+            self.tree(),
+            {"photo.jpg", "notes.txt", "images/photo.jpg",
+             "docs/notes.txt", ".organize-undo.json"},
+        )
+        self.assertEqual((self.folder / "images/photo.jpg").read_text(), "img")
+        log = json.loads((self.folder / ".organize-undo.json").read_text())
+        self.assertEqual(log["action"], "copy")
+        self.assertTrue(all(e["action"] == "copy" for e in log["moves"]))
+
+    def test_copy_dry_run_copies_nothing(self) -> None:
+        self.make_file("photo.jpg")
+        code, out, _ = self.run_main(self.folder, "--copy")
+        self.assertEqual(code, 0, out)
+        self.assertIn("would be copied", out)
+        self.assertEqual(self.tree(), {"photo.jpg"})
+
+    def test_copy_undo_deletes_copies_keeps_originals(self) -> None:
+        self.make_file("photo.jpg", "img")
+        self.make_file("notes.txt", "doc")
+        self.run_main(self.folder, "--apply", "--copy")
+        code, out, _ = self.run_main(self.folder, "--undo")
+        self.assertEqual(code, 0, out)
+        self.assertIn("copies removed, originals kept", out)
+        self.assertEqual(self.tree(), {"photo.jpg", "notes.txt"})
+        self.assertEqual((self.folder / "photo.jpg").read_text(), "img")
+
+    def test_copy_undo_keeps_copy_when_original_deleted(self) -> None:
+        # The copy may be the only remaining version: undo must not
+        # delete it, and the entry stays in the log for a retry.
+        self.make_file("photo.jpg", "img")
+        self.run_main(self.folder, "--apply", "--copy")
+        (self.folder / "photo.jpg").unlink()
+        code, _, err = self.run_main(self.folder, "--undo")
+        self.assertEqual(code, 1)
+        self.assertIn("only remaining version", err)
+        self.assertEqual(
+            self.tree(), {"images/photo.jpg", ".organize-undo.json"})
+        # Restore the original; the retry now succeeds.
+        self.make_file("photo.jpg", "img")
+        code, _, _ = self.run_main(self.folder, "--undo")
+        self.assertEqual(code, 0)
+        self.assertEqual(self.tree(), {"photo.jpg"})
+
+    def test_copy_undo_keeps_modified_copy(self) -> None:
+        self.make_file("photo.jpg", "img")
+        self.run_main(self.folder, "--apply", "--copy")
+        (self.folder / "images/photo.jpg").write_text("edited!", encoding="utf-8")
+        code, _, err = self.run_main(self.folder, "--undo")
+        self.assertEqual(code, 1)
+        self.assertIn("modified since it was made", err)
+        self.assertEqual(
+            (self.folder / "images/photo.jpg").read_text(), "edited!")
+
+    def test_copy_rerun_is_noop_no_duplicates(self) -> None:
+        self.make_file("photo.jpg", "img")
+        self.run_main(self.folder, "--apply", "--copy")
+        code, out, _ = self.run_main(self.folder, "--apply", "--copy")
+        self.assertEqual(code, 0, out)
+        self.assertIn("identical copy already exists", out)
+        self.assertIn("0 of 0 file(s) copied.", out)
+        self.assertEqual(
+            self.tree(),
+            {"photo.jpg", "images/photo.jpg", ".organize-undo.json"})
+
+    def test_copy_collision_with_different_content_gets_suffix(self) -> None:
+        self.make_file("images/photo.jpg", "old")
+        self.make_file("photo.jpg", "new")
+        code, out, _ = self.run_main(self.folder, "--apply", "--copy")
+        self.assertEqual(code, 0, out)
+        self.assertIn("Renamed to avoid overwriting", out)
+        self.assertEqual((self.folder / "images/photo.jpg").read_text(), "old")
+        self.assertEqual((self.folder / "images/photo-1.jpg").read_text(), "new")
+        self.assertEqual((self.folder / "photo.jpg").read_text(), "new")
+
+    def test_copy_composes_with_by_date_and_rename_pattern(self) -> None:
+        f = self.make_file("photo.jpg", "img")
+        set_mtime(f, 2024, 3)
+        code, out, _ = self.run_main(
+            self.folder, "--apply", "--copy", "--by-date",
+            "--rename-pattern", "{date}_{name}{ext}")
+        self.assertEqual(code, 0, out)
+        # expected_date_dir uses local time; the pattern date is the
+        # file's local mtime date too, so derive the name from it.
+        dt = datetime.fromtimestamp(f.stat().st_mtime)
+        dest = (self.folder / expected_date_dir(f)
+                / f"{dt:%Y-%m-%d}_photo.jpg")
+        self.assertTrue(dest.is_file(), self.tree())
+        self.assertTrue(f.is_file())
+
+    def test_copy_composes_with_by_size_and_recursive(self) -> None:
+        self.make_file("sub/big.zip", "x" * (200 * 1024))
+        self.make_file("sub/small.txt", "x")
+        code, out, _ = self.run_main(
+            self.folder, "--apply", "--copy", "--by-size", "--recursive")
+        self.assertEqual(code, 0, out)
+        self.assertTrue((self.folder / "small/big.zip").is_file())
+        self.assertTrue((self.folder / "tiny/small.txt").is_file())
+        self.assertTrue((self.folder / "sub/big.zip").is_file())
+        self.assertTrue((self.folder / "sub/small.txt").is_file())
+
+    def test_copy_cannot_combine_with_flatten_or_undo(self) -> None:
+        self.make_file("sub/photo.jpg")
+        code, _, err = self.run_main(
+            self.folder, "--apply", "--copy", "--flatten")
+        self.assertEqual(code, 2)
+        self.assertIn("--copy and --flatten cannot be combined", err)
+        code, _, err = self.run_main(self.folder, "--undo", "--copy")
+        self.assertEqual(code, 2)
+        self.assertIn("--undo and --copy cannot be combined", err)
+        self.assertEqual(self.tree(), {"sub/photo.jpg"})
+
+    def test_old_undo_log_without_action_still_undoes_as_move(self) -> None:
+        # Logs written before --copy have no "action" field.
+        self.make_file("images/photo.jpg", "img")
+        log = {"created": "2024-01-01T00:00:00+00:00", "moves": [
+            {"from": str(self.folder / "photo.jpg"),
+             "to": str(self.folder / "images/photo.jpg")}]}
+        (self.folder / ".organize-undo.json").write_text(
+            json.dumps(log), encoding="utf-8")
+        code, out, _ = self.run_main(self.folder, "--undo")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.tree(), {"photo.jpg"})
+
+    # -- rename-pattern attribute/index access (bug fix) ----------------
+    #
+    # {name.upper} used to slip past validation (only the base name was
+    # checked) and produce a file literally named "<built-in method
+    # upper of str object at 0x...>.jpg"; {name[100]} crashed the run
+    # with an uncaught IndexError. Both are now rejected up front.
+
+    def test_rename_pattern_rejects_attribute_and_index_access(self) -> None:
+        self.make_file("photo.jpg")
+        for pattern in ("{name.upper}{ext}", "{name[0]}{ext}",
+                        "{name[100]}{ext}", "{counter[0]}_{name}{ext}"):
+            code, _, err = self.run_main(
+                self.folder, "--apply", "--rename-pattern", pattern)
+            self.assertEqual(code, 2, pattern)
+            self.assertIn("unknown placeholder", err)
+            self.assertEqual(self.tree(), {"photo.jpg"})
 
 
 if __name__ == "__main__":

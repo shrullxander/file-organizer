@@ -43,6 +43,9 @@ Other safety guarantees:
   (`images/sub/photo.jpg` stays put); only files in ordinary subfolders
   are moved up.
 - **Files are only moved, never deleted.** Directories are never moved.
+  The one deletion in the tool: `--undo` of a `--copy` run deletes the
+  copies that run made — never the originals, and only while a copy is
+  unmodified and its original still exists (see `--copy` below).
 - **A blocked destination is a clean error, not a crash.** If a regular
   file in the folder happens to have exactly the name of a destination
   folder (e.g. a file literally called `images`), it is moved out of
@@ -95,7 +98,12 @@ python organize.py /path/to/messy-folder --apply --rename-pattern "{date}_{name}
 # Only organize files 10 KiB or larger (see below)
 python organize.py /path/to/messy-folder --apply --min-size 10KB
 
-# Undo the last --apply run (moves every file back where it came from)
+# Copy into categories instead of moving (originals stay put)
+python organize.py /path/to/messy-folder --apply --copy
+
+# Undo the last --apply run (moves every file back where it came from;
+# after a --copy run it deletes the copies instead)
+
 python organize.py /path/to/messy-folder --undo
 
 # Use a custom undo-log location instead of the default
@@ -114,6 +122,50 @@ DRY RUN — no files will be moved. Use --apply to move them.
 
 4 file(s) would be moved.
 ```
+
+## Copy instead of move (`--copy`)
+
+With `--copy`, each file is **copied** into its destination folder and
+the original stays exactly where it is (metadata is preserved, so a
+later `--by-date` sort of the copies sees the original dates). Dry-run
+is still the default: without `--apply` the plan just says what
+*would be copied*.
+
+```bash
+python organize.py /path/to/messy-folder --copy            # dry-run plan
+python organize.py /path/to/messy-folder --apply --copy    # actually copy
+python organize.py /path/to/messy-folder --apply --copy --by-date
+python organize.py /path/to/messy-folder --undo            # delete the copies
+```
+
+How it composes with the other options:
+
+- **`--by-date` / `--by-size` / `--by-extension` / `--recursive` /
+  `--exclude` / `--only-images` / `--only-docs` / `--min-size` /
+  `--rename-pattern` / dry-run**: all compose — they decide *which*
+  files and *where to*, `--copy` only changes move into copy.
+- **Collisions**: a destination name that already exists still gets
+  the numeric suffix (`photo.jpg` → `photo-1.jpg`) and is reported —
+  with one exception: if the destination already holds an **identical
+  copy** (same bytes), the file is skipped with a note. So re-running
+  a `--copy` organize is a no-op instead of piling up `photo-1.jpg`,
+  `photo-2.jpg` duplicates.
+- **`--flatten`**: cannot be combined (exit 2). Flattening empties and
+  removes subfolders, which would delete the originals `--copy`
+  promises to keep.
+- **`--undo`**: cannot be combined either (exit 2) — whether a run
+  copied or moved is recorded in the undo log itself, so the flag
+  would only mislead. Undoing a `--copy` run **deletes the copies it
+  made and never touches the originals** (moving a copy back would
+  overwrite the original that never left). A copy is deleted only
+  while it is still a regular file, unmodified since it was made
+  (its size and mtime are recorded in the log), and its original
+  still exists: if you deleted the original in the meantime, the copy
+  may be the only remaining version, so it is kept, the entry stays in
+  the log, and `--undo` exits 1 so you can resolve it and retry. The
+  same goes for a copy you have edited since. Undo logs written
+  before `--copy` existed have no action field and are undone as
+  moves, exactly as before.
 
 ## Sort by date (`--by-date`)
 
@@ -189,6 +241,11 @@ pattern is a file name with placeholders:
 python organize.py /path/to/messy-folder --apply --rename-pattern "{date}_{name}{ext}"
 python organize.py /path/to/messy-folder --apply --rename-pattern "{counter}_{name}{ext}"
 ```
+
+Attribute or index access in a placeholder (`{name.upper}`,
+`{name[0]}`) is not a placeholder and is rejected too — it used to
+produce a file literally named `<built-in method upper of str object
+at 0x...>.jpg`, or crash the run outright.
 
 `{date}_{name}{ext}` turns `photo.jpg` (modified 2024-03-15) into
 `2024-03-15_photo.jpg`. The counter restarts in each destination
@@ -333,6 +390,9 @@ How it composes with the other options:
   subfolder it came from (recreating the directories as needed).
 - **`--by-date`**: cannot be combined — the two modes disagree about
   where files go, and the tool exits with a clear error.
+- **`--copy`**: cannot be combined either (exit 2) — flattening
+  empties and removes subfolders, which would delete the originals
+  `--copy` promises to keep.
 
 ## Duplicate names
 

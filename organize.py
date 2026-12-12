@@ -23,7 +23,10 @@ SAFETY FIRST
   file itself is organized normally). Skipped symlinks are reported.
 * Never moves a file that is already inside one of the category folders.
 * Files are only moved, never deleted. Directories are never moved.
-  (With --flatten, directories left empty by the move are removed.)
+  (With --flatten, directories left empty by the move are removed.
+  The one deletion in the tool: --undo of a --copy run deletes the
+  copies that run made — never the originals, and only while a copy
+  is unmodified and its original still exists; see --copy below.)
 
 Python 3.10+, standard library only.
 
@@ -46,6 +49,7 @@ Usage:
     python organize.py <folder> --apply --rename-pattern "{date}_{name}{ext}"
     # rename files while organizing (see --rename-pattern below)
     python organize.py <folder> --apply --min-size 10KB  # only files 10 KiB and up
+    python organize.py <folder> --apply --copy   # copy into categories, keep originals
 
 --flatten moves every file sitting in a subfolder (at any depth) up to
 the folder's top level, renaming on collision exactly like the category
@@ -141,15 +145,44 @@ dry-run; with --undo it is ignored, like the other filters, because
 undo reverses whatever the log records. An unparseable size is
 rejected with a clear error (exit 2) before anything moves.
 
+--copy copies each file into its destination folder instead of moving
+it; the originals stay exactly where they are (metadata is preserved,
+so a later --by-date sort of the copies sees the original dates). It
+composes with --by-date, --by-size, --by-extension, --recursive,
+--exclude, the --only-* filters, --min-size, --rename-pattern and
+dry-run (the plan says "would be copied"). Collisions still get the
+numeric suffix and are reported — except that a destination already
+holding an identical copy (same bytes) is skipped with a note, so
+re-running a --copy organize is a no-op instead of piling up
+photo-1.jpg, photo-2.jpg duplicates. It cannot be combined with
+--flatten (flattening empties and removes subfolders, which would
+delete the originals --copy promises to keep) or with --undo (whether
+a run copied or moved is recorded in the log; the flag would only
+mislead): both combinations exit 2 before anything happens.
+
+Undo semantics for --copy are deliberately different, and the log
+records action="copy" per entry so --undo knows: undoing a copy
+DELETES the copy and never touches the original — moving the copy
+back would overwrite the original that never left. A copy is deleted
+only when it is still a regular file, unmodified since it was made
+(size and mtime recorded in the log), and its original still exists;
+if the original has since been deleted the copy may be the only
+remaining version, so it is kept, the entry stays in the log, and
+--undo exits 1 so it can be retried once resolved. Logs written
+before --copy existed have no action field and are undone as moves,
+exactly as before.
+
 Every --apply run records its moves in <folder>/.organize-undo.json
 (or the path given with --log). --undo reads that log and moves each
-file back to where it came from.
+file back to where it came from (or, for a --copy run, deletes the
+copies — see above).
 """
 
 from __future__ import annotations
 
 import argparse
 import fnmatch
+import hashlib
 import json
 import os
 import re
@@ -159,7 +192,7 @@ import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
-__version__ = "1.10.0"
+__version__ = "1.11.0"
 
 # Extension -> category. Extensions are matched case-insensitively.
 CATEGORIES: dict[str, set[str]] = {
@@ -274,8 +307,13 @@ def validate_rename_pattern(pattern: str) -> None:
                 "to 3 digits, and the other placeholders take no formatting"
             )
     for field in rename_pattern_fields(pattern):
-        base = field.split("!", 1)[0].split(".", 1)[0].split("[", 1)[0]
-        if base not in RENAME_PATTERN_FIELDS:
+        # The field must be exactly a placeholder name. Attribute or
+        # index access ({name.upper}, {name[0]}, {name[100]}) used to
+        # slip past a check that only looked at the base name, then
+        # either produced a garbage file name ("<built-in method
+        # upper of str object at 0x...>.jpg") or crashed plan_moves()
+        # with an uncaught IndexError. Reject it up front instead.
+        if field not in RENAME_PATTERN_FIELDS:
             raise ValueError(
                 "--rename-pattern may only use {name}, {ext}, {date} and "
                 f"{{counter}} — unknown placeholder {{{field}}}"
@@ -609,10 +647,37 @@ def print_rename_report(renamed: list[tuple[Path, Path]], folder: Path) -> None:
         print(f"  {src.name}  ->  {dest.relative_to(folder)}")
 
 
+def files_identical(a: Path, b: Path) -> bool:
+    """True if both are regular files (not symlinks) with identical bytes.
+
+    Used by --copy: re-running a copy organize must not pile up
+    photo-1.jpg, photo-2.jpg, ... duplicates of a file that is already
+    copied. Size is checked first; content is compared by SHA-256.
+    Any read error counts as "not identical" — the copy attempt itself
+    will then surface the real error per file.
+    """
+    try:
+        if a.is_symlink() or b.is_symlink():
+            return False
+        if not a.is_file() or not b.is_file():
+            return False
+        if a.stat().st_size != b.stat().st_size:
+            return False
+        def digest(path: Path) -> bytes:
+            h = hashlib.sha256()
+            with path.open("rb") as fh:
+                for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+                    h.update(chunk)
+            return h.digest()
+        return digest(a) == digest(b)
+    except OSError:
+        return False
+
+
 def plan_moves(
     folder: Path, files: list[Path], by_date: bool = False, flatten: bool = False,
     by_extension: bool = False, by_size: bool = False,
-    rename_pattern: str | None = None,
+    rename_pattern: str | None = None, copy: bool = False,
 ) -> tuple[list[tuple[Path, Path]], list[tuple[Path, Path]]]:
     """Map each source file to its destination, applying the no-overwrite rule.
 
@@ -643,13 +708,16 @@ def plan_moves(
     Files whose size cannot be read are skipped the same way.
     Raises ValueError when --rename-pattern would produce an empty file
     name for some file — the whole run is refused (exit 2 in main)
-    before anything moves.
+    before anything moves. With ``copy=True`` a file whose intended
+    destination already holds an identical copy is skipped with a
+    note (see files_identical), so re-running --copy is a no-op.
     """
     moves: list[tuple[Path, Path]] = []
     collision_renames: list[tuple[Path, Path]] = []
     # Track destinations claimed within this run, so two sources with the
     # same name landing in the same category don't collide with each other.
     claimed: set[Path] = set()
+    claimed_by: dict[Path, Path] = {}
     # Per-destination-folder counters for the {counter} placeholder.
     counters: dict[Path, int] = {}
     pattern_fields = (
@@ -706,10 +774,23 @@ def plan_moves(
                 rename_pattern, src, counters[dest_dir], date_str
             )
         intended = dest_dir / new_name
+        if copy and (
+            files_identical(src, intended)
+            or (intended in claimed_by and files_identical(src, claimed_by[intended]))
+        ):
+            # --copy re-run: an identical copy already sits at the
+            # destination (or an identical source earlier in this run
+            # claimed it). Copying again would only create a suffixed
+            # duplicate, so skip — the original stays, the existing
+            # copy stays, and nothing is recorded in the undo log.
+            print(f"  note: skipping {src.name} — an identical copy "
+                  f"already exists at {intended.relative_to(folder)}")
+            continue
         dest = unique_destination(intended, taken=claimed)
         if dest != intended:
             collision_renames.append((src, dest))
         claimed.add(dest)
+        claimed_by[dest] = src
         moves.append((src, dest))
     return moves, collision_renames
 
@@ -781,26 +862,49 @@ def resolve_log_path(folder: Path, log_arg: str | None) -> Path:
     return folder / DEFAULT_LOG_NAME
 
 
-def write_undo_log(log_path: Path, moves: list[tuple[Path, Path]]) -> None:
-    """Record successful moves so a later --undo can reverse them.
+def write_undo_log(
+    log_path: Path, moves: list[tuple[Path, Path]], action: str = "move"
+) -> None:
+    """Record successful moves/copies so a later --undo can reverse them.
 
     Paths are stored absolute, so the log still works if the tool is run
-    from a different working directory. Only moves that actually happened
-    are recorded; failed moves are left out.
+    from a different working directory. Only operations that actually
+    happened are recorded; failed ones are left out.
+
+    ``action`` is "move" (default) or "copy" (--copy mode) and is
+    recorded per entry, because undo means opposite things for the two:
+    a move is reversed by moving the file back, while a copy is
+    reversed by DELETING the copy — the original never left, so moving
+    the copy back would overwrite it. Copy entries also record the
+    copy's size and mtime_ns as written, so --undo can refuse to delete
+    a copy that has been modified since it was made.
     """
-    entries = [
-        {"from": str(src.resolve()), "to": str(dest.resolve())}
-        for src, dest in moves
-    ]
+    entries = []
+    for src, dest in moves:
+        entry: dict[str, object] = {
+            "from": str(src.resolve()),
+            "to": str(dest.resolve()),
+            "action": action,
+        }
+        if action == "copy":
+            try:
+                st = dest.stat()
+            except OSError:
+                pass
+            else:
+                entry["size"] = st.st_size
+                entry["mtime_ns"] = st.st_mtime_ns
+        entries.append(entry)
     payload = {
         "created": datetime.now(timezone.utc).isoformat(),
+        "action": action,
         "moves": entries,
     }
     log_path.parent.mkdir(parents=True, exist_ok=True)
     log_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
 
 
-def read_undo_log(log_path: Path) -> list[dict[str, str]]:
+def read_undo_log(log_path: Path) -> list[dict]:
     """Load and validate an undo log. Raises ValueError on bad content."""
     try:
         payload = json.loads(log_path.read_text(encoding="utf-8"))
@@ -814,6 +918,10 @@ def read_undo_log(log_path: Path) -> list[dict[str, str]]:
             not isinstance(entry, dict)
             or not isinstance(entry.get("from"), str)
             or not isinstance(entry.get("to"), str)
+            # Logs written before --copy existed have no "action";
+            # those entries are moves. Anything else is malformed —
+            # guessing here could delete a file undo should move back.
+            or entry.get("action", "move") not in ("move", "copy")
         ):
             raise ValueError(f"undo log {log_path} is malformed: bad move entry {entry!r}")
     return moves
@@ -846,11 +954,63 @@ def do_undo(log_path: Path) -> int:
         return 0
 
     restored = 0
+    removed_copies = 0
     skipped = 0
-    remaining: list[dict[str, str]] = []
+    remaining: list[dict] = []
     for entry in reversed(moves):
         original = Path(entry["from"])
         current = Path(entry["to"])
+        if entry.get("action", "move") == "copy":
+            # Undoing a copy DELETES the copy; the original is never
+            # touched (moving the copy back would overwrite it). The
+            # copy is only deleted when it is provably still the copy
+            # this tool made: a regular file, unmodified since the
+            # --copy run, with the original still in place. Otherwise
+            # the entry is skipped and kept for a later retry — in
+            # particular, if the original has since been deleted, the
+            # copy may be the only remaining version and must not be
+            # deleted.
+            problem = None
+            if current.is_symlink() or (current.exists() and not current.is_file()):
+                problem = "it is no longer a regular file"
+            elif not current.exists():
+                problem = f"no longer at {current} (moved or deleted since)"
+            elif original.is_symlink() or not original.is_file():
+                problem = (
+                    f"the original {original} is gone, so the copy may "
+                    f"be the only remaining version"
+                )
+            else:
+                try:
+                    st = current.stat()
+                except OSError as exc:
+                    problem = f"could not stat the copy: {exc}"
+                else:
+                    if (
+                        entry.get("size") not in (None, st.st_size)
+                        or entry.get("mtime_ns") not in (None, st.st_mtime_ns)
+                    ):
+                        problem = "the copy has been modified since it was made"
+            if problem is not None:
+                print(
+                    f"  warning: skipping copy {current} — {problem}; "
+                    f"not deleting it",
+                    file=sys.stderr,
+                )
+                skipped += 1
+                remaining.append(entry)
+                continue
+            try:
+                current.unlink()
+            except OSError as exc:
+                print(f"error: could not delete copy {current}: {exc}", file=sys.stderr)
+                skipped += 1
+                remaining.append(entry)
+                continue
+            print(f"  removed copy {current} (original kept: {original})")
+            removed_copies += 1
+            restored += 1
+            continue
         if not current.exists():
             print(
                 f"  warning: skipping {original.name} — "
@@ -915,7 +1075,14 @@ def do_undo(log_path: Path) -> int:
         )
         return 1
     log_path.unlink(missing_ok=True)
-    print(f"\n{restored} file(s) restored. Undo log removed.")
+    if removed_copies:
+        print(
+            f"\n{restored} entr(ies) undone "
+            f"({removed_copies} copy/copies removed, originals kept). "
+            f"Undo log removed."
+        )
+    else:
+        print(f"\n{restored} file(s) restored. Undo log removed.")
     return 0
 
 
@@ -941,6 +1108,14 @@ def main(argv: list[str] | None = None) -> int:
         "--apply",
         action="store_true",
         help="actually move files (without this flag, only print the plan)",
+    )
+    parser.add_argument(
+        "--copy",
+        action="store_true",
+        help="copy files into the destination folders instead of moving "
+             "them (originals stay where they are); --undo then deletes "
+             "the copies it made, never the originals; cannot be "
+             "combined with --flatten or --undo",
     )
     parser.add_argument(
         "--undo",
@@ -1047,11 +1222,28 @@ def main(argv: list[str] | None = None) -> int:
         if args.apply:
             print("error: --undo and --apply cannot be combined", file=sys.stderr)
             return 2
+        if args.copy:
+            # Whether a run copied or moved is recorded in the undo
+            # log itself; --copy here could only mislead (it does not
+            # select which entries to undo).
+            print("error: --undo and --copy cannot be combined "
+                  "(the undo log records whether the run copied or moved)",
+                  file=sys.stderr)
+            return 2
         # --only-images / --only-docs are ignored with --undo: undo
         # reverses whatever the log records, and a filtered run's log
         # only ever held the filtered moves.
         return do_undo(log_path)
 
+    if args.copy and args.flatten:
+        # Flattening's point is emptying subfolders and removing them;
+        # copying to the top level empties nothing, and removing the
+        # "emptied" directories would delete the originals --copy
+        # promised to keep. Refuse the combination outright.
+        print("error: --copy and --flatten cannot be combined "
+              "(--flatten empties and removes subfolders, which would "
+              "delete the originals --copy keeps)", file=sys.stderr)
+        return 2
     if args.flatten and args.by_date:
         print("error: --flatten and --by-date cannot be combined", file=sys.stderr)
         return 2
@@ -1105,6 +1297,9 @@ def main(argv: list[str] | None = None) -> int:
     if args.exclude:
         print(f"Excluding files matching: {', '.join(args.exclude)}")
 
+    if args.copy:
+        print("Copy mode: files will be copied, originals stay where they are.")
+
     if args.flatten:
         print("Flatten: files in subfolders will be moved to the top level.")
 
@@ -1140,13 +1335,17 @@ def main(argv: list[str] | None = None) -> int:
             by_extension=args.by_extension,
             by_size=args.by_size,
             rename_pattern=args.rename_pattern,
+            copy=args.copy,
         )
     except ValueError as exc:
         # --rename-pattern produced an empty file name for some file.
         print(f"error: {exc}", file=sys.stderr)
         return 2
 
-    if not args.flatten:
+    if not args.flatten and not args.copy:
+        # (In --copy mode the blocker is copied, not moved away, so it
+        # keeps blocking its folder; those copies fail per-file below
+        # and the rest still land, exactly like an excluded blocker.)
         # A file whose name matches a destination folder ("images")
         # blocks every move into that folder until it is moved away
         # itself: mkdir raises FileExistsError while the file sits
@@ -1166,11 +1365,13 @@ def main(argv: list[str] | None = None) -> int:
         moves.sort(key=lambda move: 0 if move[0].name in dest_top_names
                    else 1)
 
+    verb = "copied" if args.copy else "moved"
     if not args.apply:
-        print(f"DRY RUN — no files will be moved. Use --apply to move them.")
+        print(f"DRY RUN — no files will be {verb}. Use --apply to "
+              f"{'copy' if args.copy else 'move'} them.")
         for src, dest in moves:
             print(f"  {src.relative_to(folder)}  ->  {dest.relative_to(folder)}")
-        print(f"\n{len(moves)} file(s) would be moved.")
+        print(f"\n{len(moves)} file(s) would be {verb}.")
         print_rename_report(collision_renames, folder)
         if args.flatten:
             print_empty_dirs_report(
@@ -1192,9 +1393,15 @@ def main(argv: list[str] | None = None) -> int:
         # log.
         try:
             dest.parent.mkdir(parents=True, exist_ok=True)
-            shutil.move(str(src), str(dest))
+            if args.copy:
+                # copy2 preserves metadata (mtime), so a --by-date
+                # re-sort of the copies sees the original dates.
+                shutil.copy2(str(src), str(dest))
+            else:
+                shutil.move(str(src), str(dest))
         except OSError as exc:
-            print(f"error: could not move {src} -> {dest}: {exc}", file=sys.stderr)
+            print(f"error: could not {'copy' if args.copy else 'move'} "
+                  f"{src} -> {dest}: {exc}", file=sys.stderr)
             continue
         print(f"  {src.relative_to(folder)}  ->  {dest.relative_to(folder)}")
         moved += 1
@@ -1212,13 +1419,16 @@ def main(argv: list[str] | None = None) -> int:
 
     if successful:
         try:
-            write_undo_log(log_path, successful)
+            write_undo_log(
+                log_path, successful,
+                action="copy" if args.copy else "move",
+            )
         except OSError as exc:
             print(f"warning: could not write undo log {log_path}: {exc}", file=sys.stderr)
         else:
             print(f"Undo log written to {log_path}")
 
-    print(f"\n{moved} of {len(moves)} file(s) moved.")
+    print(f"\n{moved} of {len(moves)} file(s) {verb}.")
     # Only collision renames among the moves that actually happened
     # are reported — a --rename-pattern rename on its own is not a
     # collision, even though it changes the file name.
