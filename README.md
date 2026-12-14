@@ -3,7 +3,8 @@
 A tiny, safe CLI that sorts a folder's files into subfolders by type:
 `images`, `docs`, `audio`, `video`, `archives`, `code`, `other`.
 With `--by-date` it sorts by modification date instead, into
-`YYYY/MM` folders. With `--by-size` it sorts by file size instead,
+`YYYY/MM` folders; with `--by-type-date` it does both — category
+first, then `YYYY/MM` inside it (`images/2024/03/photo.jpg`). With `--by-size` it sorts by file size instead,
 into `tiny`/`small`/`medium`/`large` folders. With `--flatten` it does
 the opposite: it pulls every file out of subfolders back to the top
 level and removes the directories left empty.
@@ -22,7 +23,10 @@ Other safety guarantees:
 
 - **Never overwrites.** If a file with the same name already exists in the
   destination folder, the incoming file is renamed with a numeric suffix
-  (`photo.jpg` → `photo-1.jpg` → `photo-2.jpg`).
+  (`photo.jpg` → `photo-1.jpg` → `photo-2.jpg`). A broken symlink at the
+  destination counts as existing too — it is left untouched and the
+  incoming file gets the suffix (likewise, `--undo` refuses to restore
+  over a broken symlink sitting at the original location).
 - **Never moves dotfiles** (files whose name starts with `.`).
 - **Never moves files inside hidden directories** (`.git`, `.venv`,
   `.hidden/` …). In `--recursive` mode the walk descends into them,
@@ -70,6 +74,9 @@ python organize.py /path/to/messy-folder --apply --recursive
 # Sort by modification date instead of by type (YYYY/MM folders)
 python organize.py /path/to/messy-folder --apply --by-date
 
+# Sort by type, then by date inside each category (images/2024/03/...)
+python organize.py /path/to/messy-folder --apply --by-type-date
+
 # Sort by file size instead of by type (tiny/small/medium/large)
 python organize.py /path/to/messy-folder --apply --by-size
 
@@ -100,6 +107,9 @@ python organize.py /path/to/messy-folder --apply --min-size 10KB
 
 # Copy into categories instead of moving (originals stay put)
 python organize.py /path/to/messy-folder --apply --copy
+
+# Limit traversal depth (depth 1 = top level only, 2 = + immediate subfolders)
+python organize.py /path/to/messy-folder --apply --recursive --max-depth 2
 
 # Undo the last --apply run (moves every file back where it came from;
 # after a --copy run it deletes the copies instead)
@@ -187,6 +197,35 @@ run writes the same `.organize-undo.json` log — so `--undo` reverses a
 no-op for files already in their `YYYY/MM` folder, and switching modes
 re-sorts: files left in category folders by an earlier category run are
 picked up by a `--by-date` run, and vice versa.
+
+## Sort by type, then date (`--by-type-date`)
+
+With `--by-type-date`, each file goes to
+`<folder>/<category>/YYYY/MM/` — category first (`images`, `docs`,
+…), then the year and zero-padded month of its last-modification
+time, in local time. A photo from March 2024 lands in
+`images/2024/03/`, a PDF from the same month in `docs/2024/03/`.
+
+```bash
+python organize.py /path/to/messy-folder --apply --by-type-date
+python organize.py /path/to/messy-folder --apply --by-type-date --recursive
+python organize.py /path/to/messy-folder --apply --by-type-date --by-extension
+```
+
+Everything else works the same as category mode: dry-run is still the
+default, name collisions still get a numeric suffix, and every
+`--apply` run writes the same `.organize-undo.json` log — so `--undo`
+reverses a `--by-type-date` run exactly like a category run.
+Re-running is a no-op for files already in `<category>/YYYY/MM/`;
+with `--recursive`, a file sitting loose in a category folder
+(`images/photo.jpg`, no date level yet) or filed under the wrong
+category is still collected and filed into its proper
+`<category>/YYYY/MM/` home. It composes with `--by-extension` (one
+more level inside: `images/2024/03/jpg/`), `--recursive`, `--copy`,
+`--exclude`, the `--only-*` filters, `--min-size`,
+`--rename-pattern`, and dry-run. It cannot be combined with
+`--by-date` or `--by-size` (each already chooses the whole sort) or
+with `--flatten` — those combinations exit 2 before anything moves.
 
 ## Sort by size (`--by-size`)
 
@@ -326,7 +365,41 @@ above"). It composes with every sort mode (`--by-date`, `--by-size`,
 only the files that would actually move. Like the other filters,
 `--min-size` is ignored with `--undo`: undo reverses whatever the
 logged `--apply` run actually moved. An unparseable size (`--min-size
-10XB`) is rejected with a clear error (exit 2) before anything moves.
+10XB`) is rejected with a clear error (exit 2) before anything moves —
+as is a size so large it cannot be represented (hundreds of digits, or
+a huge number with a `TB` suffix), which used to crash with a
+traceback.
+
+## Limit traversal depth (`--max-depth`)
+
+`--max-depth N` caps how deep the traversal goes. Depth is counted
+from the folder itself, like `find(1)`: a file directly in the folder
+is at **depth 1**, a file in an immediate subfolder
+(`sub/photo.jpg`) is at **depth 2**, `sub/deeper/photo.jpg` is depth
+3, and so on. So `--max-depth 1` organizes only the top level,
+`--max-depth 2` adds the immediate subfolders, and anything deeper
+is left exactly where it is — not moved, not listed in a dry-run,
+not recorded in the undo log.
+
+```bash
+python organize.py /path/to/messy-folder --apply --recursive --max-depth 2
+python organize.py /path/to/messy-folder --apply --max-depth 2   # same thing
+python organize.py /path/to/messy-folder --apply --flatten --max-depth 2
+```
+
+Passing `--max-depth` on its own activates this limited recursion —
+no separate `--recursive` is needed, though combining the two is
+fine and means the same thing. It composes with `--exclude`, the
+`--only-*` filters, every sort mode (`--by-date`, `--by-type-date`,
+`--by-size`, `--by-extension`), `--copy`, `--min-size`,
+`--rename-pattern` and dry-run. With `--flatten` it limits how deep
+the flatten reaches: only files at depth ≤ N are pulled up, and only
+directories emptied by those moves are removed. Like the other
+collection filters it is ignored with `--undo` — undo reverses
+whatever the logged `--apply` run actually moved, so undoing a
+`--max-depth` run restores exactly the files that run moved. `N`
+must be an integer ≥ 1; `0`, `-1`, `1.5` or `abc` are rejected with
+a clear error (exit 2) before anything moves.
 
 ## Exclude files (`--exclude`)
 

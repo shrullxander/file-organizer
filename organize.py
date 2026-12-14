@@ -35,6 +35,7 @@ Usage:
     python organize.py <folder> --apply    # actually move files
     python organize.py <folder> --apply --recursive
     python organize.py <folder> --apply --by-date
+    python organize.py <folder> --apply --by-type-date  # category/YYYY/MM/ subfolders
     python organize.py <folder> --apply --by-extension  # category/ext/ subfolders
     python organize.py <folder> --apply --by-date --by-extension
     python organize.py <folder> --apply --by-size       # tiny/small/medium/large
@@ -50,6 +51,8 @@ Usage:
     # rename files while organizing (see --rename-pattern below)
     python organize.py <folder> --apply --min-size 10KB  # only files 10 KiB and up
     python organize.py <folder> --apply --copy   # copy into categories, keep originals
+    python organize.py <folder> --apply --recursive --max-depth 2
+    # only the top level and its immediate subfolders (see --max-depth)
 
 --flatten moves every file sitting in a subfolder (at any depth) up to
 the folder's top level, renaming on collision exactly like the category
@@ -85,6 +88,21 @@ filtered moves anyway.
 goes to <folder>/YYYY/MM/ (year/month of its mtime, local time).
 Category mode is the default. Both modes record the same undo log, so
 --undo reverses a --by-date run exactly like a category run.
+
+--by-type-date combines the two: each file goes to
+<folder>/<category>/YYYY/MM/ — category first (images, docs, ...),
+then year/month of its mtime (local time), so a photo library ends up
+as images/2024/03/photo.jpg. It composes with --by-extension (one
+more level inside: <category>/YYYY/MM/<ext>/), --recursive, --copy,
+--exclude, the --only-* filters, --min-size, --rename-pattern and
+dry-run, and every --apply run writes the same undo log, so --undo
+reverses a --by-type-date run exactly like any other. It cannot be
+combined with --by-date or --by-size (each already chooses the whole
+sort) or with --flatten: those combinations exit 2 before anything
+moves. Re-runs are no-ops for files already in
+<category>/YYYY/MM/; a file sitting loose in a category folder
+(images/photo.jpg) or in the wrong category is still collected in
+--recursive mode and filed into its proper category/YYYY/MM/ home.
 
 --by-size sorts by file size instead of by type: each file goes to a
 size bucket — <folder>/tiny/ (under 100 KiB), <folder>/small/ (under
@@ -172,6 +190,25 @@ remaining version, so it is kept, the entry stays in the log, and
 before --copy existed have no action field and are undone as moves,
 exactly as before.
 
+--max-depth N limits how deep the traversal goes. Depth is counted
+from the folder itself, like find(1): a file directly in <folder> is
+at depth 1, a file in an immediate subfolder (<folder>/sub/photo.jpg)
+is at depth 2, <folder>/sub/deeper/photo.jpg is depth 3, and so on.
+--max-depth 1 therefore organizes only the top level, --max-depth 2
+adds the immediate subfolders, and files deeper than N are left
+exactly where they are (not moved, not listed, not logged). Passing
+--max-depth on its own activates this limited recursion — no separate
+--recursive is needed, though combining the two is fine and means the
+same thing. It composes with --exclude, the --only-* filters, every
+sort mode (--by-date, --by-type-date, --by-size, --by-extension),
+--copy, --min-size, --rename-pattern and dry-run, and with --flatten
+it limits how deep the flatten reaches (only files at depth <= N are
+pulled up, and only directories emptied by those moves are removed).
+Like the other collection filters it is ignored with --undo, because
+undo reverses whatever the log records. N must be an integer >= 1;
+anything else (0, -1, 1.5, "abc") is rejected with exit 2 before
+anything moves.
+
 Every --apply run records its moves in <folder>/.organize-undo.json
 (or the path given with --log). --undo reads that log and moves each
 file back to where it came from (or, for a --copy run, deletes the
@@ -184,6 +221,7 @@ import argparse
 import fnmatch
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -192,7 +230,7 @@ import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
-__version__ = "1.11.0"
+__version__ = "1.13.0"
 
 # Extension -> category. Extensions are matched case-insensitively.
 CATEGORIES: dict[str, set[str]] = {
@@ -406,7 +444,11 @@ def parse_size(text: str) -> int:
     A number with an optional suffix — B, K/KB, M/MB, G/GB, T/TB,
     case-insensitive; a bare number is bytes, and decimals are allowed
     ("1.5MB" is 1.5 MiB). Suffixes are 1024-based, matching the
-    --by-size buckets. Raises ValueError on anything unparseable.
+    --by-size buckets. Raises ValueError on anything unparseable —
+    including a number so large it overflows to infinity (a few
+    hundred digits, or a big number times a TB multiplier), which
+    used to reach int(inf) and crash with an uncaught OverflowError
+    traceback instead of the clear exit-2 error.
     """
     match = _SIZE_RE.match(text)
     if match is None:
@@ -421,7 +463,13 @@ def parse_size(text: str) -> int:
             "--min-size must be a size like 10KB, 1MB or 500 (bytes) — "
             f"unknown suffix {suffix!r} in {text!r}"
         )
-    return int(float(number) * multiplier)
+    value = float(number) * multiplier
+    if not math.isfinite(value):
+        raise ValueError(
+            "--min-size is too large to represent: "
+            f"{text!r}"
+        )
+    return int(value)
 
 
 def format_size(size: int) -> str:
@@ -443,15 +491,23 @@ def unique_destination(dest: Path, taken: set[Path] | frozenset[Path] = frozense
     If ``dest`` already exists (on disk, or already claimed by an earlier
     move in this run via ``taken``), append a numeric suffix before the
     extension: photo.jpg -> photo-1.jpg -> photo-2.jpg ...
+
+    Existence is tested with lexists, not exists: a broken symlink at
+    the destination still occupies the name, and exists() is False for
+    it — the old check therefore returned the symlink's own path and
+    the move silently destroyed the symlink (and --copy would have
+    written through it to its target), breaking the never-overwrite
+    rule. A broken symlink now gets the same suffix treatment as any
+    other existing file.
     """
-    if not dest.exists() and dest not in taken:
+    if not os.path.lexists(dest) and dest not in taken:
         return dest
     stem = dest.stem
     suffix = dest.suffix
     counter = 1
     while True:
         candidate = dest.with_name(f"{stem}-{counter}{suffix}")
-        if not candidate.exists() and candidate not in taken:
+        if not os.path.lexists(candidate) and candidate not in taken:
             return candidate
         counter += 1
 
@@ -496,8 +552,10 @@ def collect_files(
     exclude_patterns: list[str] | None = None,
     flatten: bool = False,
     by_size: bool = False,
+    by_type_date: bool = False,
     skip_paths: set[Path] | frozenset[Path] | None = None,
     min_size: int | None = None,
+    max_depth: int | None = None,
 ) -> list[Path]:
     """Collect the files to organize (top level, or all levels if recursive).
 
@@ -512,11 +570,22 @@ def collect_files(
     matching an --exclude glob pattern, and files already inside a
     destination folder (so re-runs are no-ops for already-sorted files):
     in category mode that is a category folder, in --by-date mode a
-    YYYY/MM date folder. Files smaller than ``min_size`` (--min-size)
+    YYYY/MM date folder, in --by-type-date mode a
+    <category>/YYYY/MM folder (the category must be the file's own —
+    a photo loose in images/, or filed under the wrong category, is
+    still collected so it can be filed properly). Files smaller than ``min_size`` (--min-size)
     are left alone too. Skipped symlinks are reported once, on stderr.
     Files in ``skip_paths`` (resolved absolute paths — the undo log
     itself, when --log points inside the folder) are never collected:
     the log must stay where --undo will look for it.
+
+    ``max_depth`` (--max-depth) caps the traversal depth, counted
+    find(1)-style from ``folder``: a file directly in ``folder`` is
+    depth 1, in an immediate subfolder depth 2, and so on; files
+    deeper than ``max_depth`` are never collected. It activates the
+    recursive walk on its own (``recursive`` need not be set), and
+    with --flatten it limits how deep the flatten reaches. It must
+    be >= 1 when given.
 
     With --flatten the collection is different: every file sitting in a
     subfolder at any depth is collected (flattening is inherently
@@ -526,17 +595,27 @@ def collect_files(
     a category folder is exactly what flattening is for. The dotfile,
     hidden-directory, symlink, filter and exclude skips still apply.
     """
+    if max_depth is not None and max_depth < 1:
+        raise ValueError(f"max_depth must be >= 1, got {max_depth!r}")
     script_path = Path(__file__).resolve()
     category_names = set(CATEGORIES) | {FALLBACK_CATEGORY}
     files: list[Path] = []
     skipped_symlinks = 0
 
-    if recursive or flatten:
+    if recursive or flatten or max_depth is not None:
         iterator = folder.rglob("*")
     else:
         iterator = folder.iterdir()
 
     for entry in iterator:
+        rel_parts = entry.relative_to(folder).parts
+        if max_depth is not None and len(rel_parts) > max_depth:
+            # Deeper than --max-depth allows (depth 1 = directly in
+            # the folder, depth 2 = an immediate subfolder, ...):
+            # never collected, and not even counted as a skipped
+            # symlink — as far as this run is concerned it is
+            # outside the traversal.
+            continue
         if entry.is_symlink():
             # A symlink is never moved, even when it points at a regular
             # file: moving it into a category folder breaks a relative
@@ -559,7 +638,6 @@ def collect_files(
             # the real files. The default log is a dotfile and was
             # already skipped above; this covers a non-dotfile --log.
             continue
-        rel_parts = entry.relative_to(folder).parts
         # Never touch files inside a hidden directory. In recursive mode
         # rglob descends into .git, .venv and the like, and a file such
         # as .git/config does not start with "." itself, so the dotfile
@@ -608,7 +686,21 @@ def collect_files(
         # In --flatten mode this check is skipped: the destination is
         # the top level, so no file can already be "in" it.
         if not flatten:
-            if by_size:
+            if by_type_date:
+                # Destination is <category>/YYYY/MM/<name> (plus an
+                # optional <ext> level with --by-extension, which
+                # still starts with those three components). Only a
+                # file already under its OWN category and a YYYY/MM
+                # pair is sorted; images/photo.jpg (no date level)
+                # and docs/2024/03/photo.jpg (wrong category) are
+                # collected and re-filed.
+                if (
+                    len(rel_parts) >= 4
+                    and rel_parts[0] == category_for(entry)
+                    and is_date_folder_name(rel_parts[1], rel_parts[2])
+                ):
+                    continue
+            elif by_size:
                 # In --by-size mode the destination is one level deep
                 # (tiny/small/medium/large), so a file already there
                 # has a bucket folder as its first component.
@@ -677,6 +769,7 @@ def files_identical(a: Path, b: Path) -> bool:
 def plan_moves(
     folder: Path, files: list[Path], by_date: bool = False, flatten: bool = False,
     by_extension: bool = False, by_size: bool = False,
+    by_type_date: bool = False,
     rename_pattern: str | None = None, copy: bool = False,
 ) -> tuple[list[tuple[Path, Path]], list[tuple[Path, Path]]]:
     """Map each source file to its destination, applying the no-overwrite rule.
@@ -690,12 +783,15 @@ def plan_moves(
 
     Category mode (default): <folder>/<category>/<name>.
     --by-date mode: <folder>/YYYY/MM/<name>, from the file's mtime.
+    --by-type-date mode: <folder>/<category>/YYYY/MM/<name> — category
+    first, then year/month of the mtime.
     --by-size mode: <folder>/<bucket>/<name>, from the file's size
     (tiny/small/medium/large).
     --flatten mode: <folder>/<name> — every file goes to the top level.
     --by-extension adds one level inside the destination folder:
     <folder>/<category>/<ext>/<name> (or <folder>/YYYY/MM/<ext>/<name>
-    with --by-date); files with no extension go to "no-extension".
+    with --by-date, <folder>/<category>/YYYY/MM/<ext>/<name> with
+    --by-type-date); files with no extension go to "no-extension".
     --rename-pattern renames each file while it is organized (see
     apply_rename_pattern): {counter} counts 1-based per destination
     folder, so two files landing in the same folder get different
@@ -727,6 +823,17 @@ def plan_moves(
     for src in files:
         if flatten:
             dest_dir = folder
+        elif by_type_date:
+            try:
+                year, month = date_parts(src)
+            except (OSError, ValueError, OverflowError) as exc:
+                print(
+                    f"  warning: skipping {src.name} — "
+                    f"could not read modification time: {exc}",
+                    file=sys.stderr,
+                )
+                continue
+            dest_dir = folder / category_for(src) / year / month
         elif by_date:
             try:
                 year, month = date_parts(src)
@@ -1025,7 +1132,12 @@ def do_undo(log_path: Path) -> int:
             # other two failure cases kept their entries.)
             remaining.append(entry)
             continue
-        if original.exists():
+        if os.path.lexists(original):
+            # lexists, not exists: a broken symlink now sitting at the
+            # original location still occupies the name, and exists()
+            # is False for it — the restore used to move the file
+            # straight over it, destroying the symlink. It blocks the
+            # restore like any other file there.
             # An empty directory at the original path is an artifact of
             # the --apply run itself: moving a file into a folder named
             # after the file (e.g. a file called "docs" moved to
@@ -1036,12 +1148,12 @@ def do_undo(log_path: Path) -> int:
             # and the undo never completed. Only an *empty* directory
             # is removed; a non-empty one (or a real file) still blocks
             # the restore, as before.
-            if original.is_dir():
+            if original.is_dir() and not original.is_symlink():
                 try:
                     original.rmdir()
                 except OSError:
                     pass
-            if original.exists():
+            if os.path.lexists(original):
                 print(
                     f"  warning: skipping {original.name} — "
                     f"a file already exists at {original}, not overwriting",
@@ -1092,6 +1204,7 @@ def main(argv: list[str] | None = None) -> int:
         description=(
             "Sort a folder's files into subfolders by type "
             "(or, with --by-date, by year/month of modification date; "
+            "or, with --by-type-date, by type then year/month; "
             "or, with --by-size, by file size into tiny/small/medium/large; "
             "or, with --flatten, pull files out of subfolders to the "
             "top level). With --rename-pattern, rename each file while "
@@ -1134,9 +1247,30 @@ def main(argv: list[str] | None = None) -> int:
         help="also organize files in subfolders (destination folders are skipped)",
     )
     parser.add_argument(
+        "--max-depth",
+        type=int,
+        default=None,
+        metavar="N",
+        help="limit traversal depth, find(1)-style: depth 1 is files "
+             "directly in the folder, depth 2 adds immediate "
+             "subfolders, and so on; files deeper than N are left "
+             "alone. Activates limited recursion on its own "
+             "(--recursive is not required); with --flatten it limits "
+             "how deep the flatten reaches. N must be an integer >= 1",
+    )
+    parser.add_argument(
         "--by-date",
         action="store_true",
         help="sort by modification date into YYYY/MM folders instead of by type",
+    )
+    parser.add_argument(
+        "--by-type-date",
+        action="store_true",
+        help="sort by type, then by modification date: "
+             "<category>/YYYY/MM/<name> (e.g. images/2024/03/photo.jpg); "
+             "composes with --by-extension (<category>/YYYY/MM/<ext>/), "
+             "--recursive, --copy and the filters; cannot be combined "
+             "with --by-date, --by-size or --flatten",
     )
     parser.add_argument(
         "--by-size",
@@ -1218,6 +1352,12 @@ def main(argv: list[str] | None = None) -> int:
 
     log_path = resolve_log_path(folder, args.log)
 
+    if args.max_depth is not None and args.max_depth < 1:
+        print("error: --max-depth must be an integer >= 1 "
+              "(depth 1 = files directly in the folder)",
+              file=sys.stderr)
+        return 2
+
     if args.undo:
         if args.apply:
             print("error: --undo and --apply cannot be combined", file=sys.stderr)
@@ -1230,6 +1370,8 @@ def main(argv: list[str] | None = None) -> int:
                   "(the undo log records whether the run copied or moved)",
                   file=sys.stderr)
             return 2
+        # --max-depth is ignored with --undo, like the filters below
+        # (an invalid value above is still a usage error).
         # --only-images / --only-docs are ignored with --undo: undo
         # reverses whatever the log records, and a filtered run's log
         # only ever held the filtered moves.
@@ -1246,6 +1388,20 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     if args.flatten and args.by_date:
         print("error: --flatten and --by-date cannot be combined", file=sys.stderr)
+        return 2
+    if args.by_type_date and args.by_date:
+        print("error: --by-type-date and --by-date cannot be combined "
+              "(--by-type-date already sorts by date, inside each "
+              "category folder)", file=sys.stderr)
+        return 2
+    if args.by_type_date and args.by_size:
+        print("error: --by-type-date and --by-size cannot be combined "
+              "(both choose how files are sorted)", file=sys.stderr)
+        return 2
+    if args.by_type_date and args.flatten:
+        print("error: --by-type-date and --flatten cannot be combined "
+              "(--flatten pulls files to the top level, leaving no "
+              "category folder to sort into)", file=sys.stderr)
         return 2
     if args.by_size and args.by_date:
         print("error: --by-size and --by-date cannot be combined "
@@ -1284,8 +1440,10 @@ def main(argv: list[str] | None = None) -> int:
         exclude_patterns=args.exclude,
         flatten=args.flatten,
         by_size=args.by_size,
+        by_type_date=args.by_type_date,
         skip_paths={log_path.resolve()},
         min_size=min_size,
+        max_depth=args.max_depth,
     )
     if not files:
         if args.flatten:
@@ -1293,6 +1451,10 @@ def main(argv: list[str] | None = None) -> int:
         else:
             print(f"Nothing to organize in {folder}")
         return 0
+
+    if args.max_depth is not None:
+        print(f"Max depth: {args.max_depth} (depth 1 = files directly "
+              f"in the folder; deeper files are left alone).")
 
     if args.exclude:
         print(f"Excluding files matching: {', '.join(args.exclude)}")
@@ -1306,6 +1468,10 @@ def main(argv: list[str] | None = None) -> int:
     if args.by_extension:
         print("Sort by extension: each destination folder gets one "
               "subfolder per extension.")
+
+    if args.by_type_date:
+        print("Sort by type, then date: <category>/YYYY/MM/ folders "
+              "(category first, then year/month of modification date).")
 
     if args.by_size:
         print("Sort by size: tiny/ (<100 KiB), small/ (<1 MiB), "
@@ -1334,6 +1500,7 @@ def main(argv: list[str] | None = None) -> int:
             flatten=args.flatten,
             by_extension=args.by_extension,
             by_size=args.by_size,
+            by_type_date=args.by_type_date,
             rename_pattern=args.rename_pattern,
             copy=args.copy,
         )

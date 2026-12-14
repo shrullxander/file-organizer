@@ -30,7 +30,14 @@ used to fail later with a cryptic "Unknown format code" error instead
 of a clear rejection up front), --copy (copy into categories, keep
 originals; undo deletes the copies, never the originals), and the
 rename-pattern attribute/index bug ({name.upper} used to produce a
-garbage file name and {name[100]} crashed with IndexError).
+garbage file name and {name[100]} crashed with IndexError),
+--by-type-date (category, then YYYY/MM), and the broken-symlink bug
+(a broken symlink at the destination — or at the original location
+during --undo — used to be silently overwritten, because exists()
+is False for a broken symlink), --max-depth (v1.13.0: find-style
+depth cap, depth 1 = top level), and the --min-size overflow bug
+(v1.13.0 fix: a huge size overflowed to infinity and crashed with
+OverflowError instead of a clean exit 2).
 """
 
 from __future__ import annotations
@@ -1672,6 +1679,338 @@ class OrganizeTestCase(unittest.TestCase):
             self.assertEqual(code, 2, pattern)
             self.assertIn("unknown placeholder", err)
             self.assertEqual(self.tree(), {"photo.jpg"})
+
+    # -- --by-type-date --------------------------------------------------
+    #
+    # Category first, then year/month of mtime:
+    # <folder>/<category>/YYYY/MM/<name>.
+
+    def test_by_type_date_groups_by_category_then_date(self) -> None:
+        old = self.make_file("old-photo.jpg")
+        set_mtime(old, 2023, 1)
+        new = self.make_file("new-photo.jpg")
+        set_mtime(new, 2025, 12)
+        doc = self.make_file("report.pdf")
+        set_mtime(doc, 2023, 1)
+        misc = self.make_file("data.xyz")
+        set_mtime(misc, 2024, 6)
+        code, out, _ = self.run_main(
+            self.folder, "--apply", "--by-type-date")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(
+            self.tree(),
+            {
+                "images/2023/01/old-photo.jpg",
+                "images/2025/12/new-photo.jpg",
+                "docs/2023/01/report.pdf",
+                "other/2024/06/data.xyz",
+                ".organize-undo.json",
+            },
+        )
+
+    def test_by_type_date_dry_run_moves_nothing(self) -> None:
+        f = self.make_file("photo.jpg")
+        set_mtime(f, 2024, 6)
+        code, out, _ = self.run_main(self.folder, "--by-type-date")
+        self.assertEqual(code, 0, out)
+        self.assertIn("images/2024/06/photo.jpg", out)
+        self.assertEqual(self.tree(), {"photo.jpg"})
+
+    def test_by_type_date_rerun_recursive_is_noop(self) -> None:
+        f = self.make_file("photo.jpg")
+        set_mtime(f, 2024, 6)
+        code, _, _ = self.run_main(
+            self.folder, "--apply", "--by-type-date")
+        self.assertEqual(code, 0)
+        code, out, _ = self.run_main(
+            self.folder, "--apply", "--by-type-date", "--recursive")
+        self.assertEqual(code, 0, out)
+        self.assertIn("Nothing to organize", out)
+        self.assertEqual(
+            self.tree(),
+            {"images/2024/06/photo.jpg", ".organize-undo.json"})
+
+    def test_by_type_date_recursive_refiles_loose_and_wrong_category(self) -> None:
+        # Loose in its category (no date level yet) and filed under the
+        # wrong category: both are collected and filed properly. A
+        # file already in <own category>/YYYY/MM/ stays put.
+        loose = self.make_file("images/loose.jpg")
+        set_mtime(loose, 2024, 3)
+        wrong = self.make_file("docs/2024/03/wrong.jpg")
+        set_mtime(wrong, 2024, 3)
+        done = self.make_file("images/2024/03/done.jpg")
+        set_mtime(done, 2024, 3)
+        code, out, _ = self.run_main(
+            self.folder, "--apply", "--by-type-date", "--recursive")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(
+            self.tree(),
+            {
+                "images/2024/03/loose.jpg",
+                "images/2024/03/wrong.jpg",
+                "images/2024/03/done.jpg",
+                ".organize-undo.json",
+            },
+        )
+
+    def test_by_type_date_undo_restores(self) -> None:
+        f = self.make_file("photo.jpg")
+        set_mtime(f, 2024, 6)
+        g = self.make_file("sub/report.pdf")
+        set_mtime(g, 2023, 2)
+        code, _, _ = self.run_main(
+            self.folder, "--apply", "--by-type-date", "--recursive")
+        self.assertEqual(code, 0)
+        self.assertIn("images/2024/06/photo.jpg", self.tree())
+        self.assertIn("docs/2023/02/report.pdf", self.tree())
+        code, out, _ = self.run_main(self.folder, "--undo")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.tree(), {"photo.jpg", "sub/report.pdf"})
+
+    def test_by_type_date_composes_with_by_extension_and_copy(self) -> None:
+        f = self.make_file("photo.jpg")
+        set_mtime(f, 2024, 6)
+        g = self.make_file("notes.txt")
+        set_mtime(g, 2024, 6)
+        code, out, _ = self.run_main(
+            self.folder, "--apply", "--by-type-date",
+            "--by-extension", "--copy")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(
+            self.tree(),
+            {
+                "photo.jpg", "notes.txt",
+                "images/2024/06/jpg/photo.jpg",
+                "docs/2024/06/txt/notes.txt",
+                ".organize-undo.json",
+            },
+        )
+        # Undo of the copy run deletes the copies, keeps originals.
+        code, out, _ = self.run_main(self.folder, "--undo")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.tree(), {"photo.jpg", "notes.txt"})
+
+    def test_by_type_date_collision_gets_suffix(self) -> None:
+        existing = self.make_file("images/2024/06/photo.jpg", "old")
+        set_mtime(existing, 2024, 6)
+        incoming = self.make_file("photo.jpg", "new")
+        set_mtime(incoming, 2024, 6)
+        code, out, _ = self.run_main(
+            self.folder, "--apply", "--by-type-date")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(
+            (self.folder / "images/2024/06/photo.jpg").read_text(), "old")
+        self.assertEqual(
+            (self.folder / "images/2024/06/photo-1.jpg").read_text(), "new")
+        self.assertIn("Renamed to avoid overwriting", out)
+
+    def test_by_type_date_conflicts_exit_2(self) -> None:
+        self.make_file("photo.jpg")
+        for other in ("--by-date", "--by-size", "--flatten"):
+            code, _, err = self.run_main(
+                self.folder, "--apply", "--by-type-date", other)
+            self.assertEqual(code, 2, other)
+            self.assertIn("cannot be combined", err)
+            self.assertEqual(self.tree(), {"photo.jpg"})
+
+    # -- broken symlink at the destination (bug fix) ---------------------
+    #
+    # exists() is False for a broken symlink, so unique_destination()
+    # used to return the symlink's own path and the move destroyed it
+    # (and --copy wrote through it). Same class in --undo: a broken
+    # symlink at the original location was moved over.
+
+    def test_broken_symlink_at_destination_is_not_overwritten(self) -> None:
+        self.make_file("photo.jpg", "new")
+        (self.folder / "images").mkdir()
+        os.symlink("gone-target.jpg", self.folder / "images/photo.jpg")
+        code, out, _ = self.run_main(self.folder, "--apply")
+        self.assertEqual(code, 0, out)
+        link = self.folder / "images/photo.jpg"
+        self.assertTrue(link.is_symlink())
+        self.assertEqual(os.readlink(link), "gone-target.jpg")
+        self.assertEqual(
+            (self.folder / "images/photo-1.jpg").read_text(), "new")
+        self.assertIn("Renamed to avoid overwriting", out)
+
+    def test_broken_symlink_at_destination_copy_does_not_write_through(self) -> None:
+        self.make_file("photo.jpg", "new")
+        (self.folder / "images").mkdir()
+        os.symlink("gone-target.jpg", self.folder / "images/photo.jpg")
+        code, out, _ = self.run_main(self.folder, "--apply", "--copy")
+        self.assertEqual(code, 0, out)
+        self.assertTrue((self.folder / "images/photo.jpg").is_symlink())
+        # The symlink target must not have been created by the copy.
+        self.assertFalse((self.folder / "images/gone-target.jpg").exists())
+        self.assertEqual(
+            (self.folder / "images/photo-1.jpg").read_text(), "new")
+        self.assertEqual((self.folder / "photo.jpg").read_text(), "new")
+
+    def test_undo_broken_symlink_at_original_blocks_restore(self) -> None:
+        self.make_file("photo.jpg", "img")
+        code, _, _ = self.run_main(self.folder, "--apply")
+        self.assertEqual(code, 0)
+        os.symlink("gone-target.jpg", self.folder / "photo.jpg")
+        code, _, err = self.run_main(self.folder, "--undo")
+        self.assertEqual(code, 1)
+        self.assertIn("already exists", err)
+        # Symlink untouched, organized file untouched, entry kept.
+        self.assertTrue((self.folder / "photo.jpg").is_symlink())
+        self.assertEqual(
+            (self.folder / "images/photo.jpg").read_text(), "img")
+        self.assertTrue((self.folder / ".organize-undo.json").exists())
+        # Remove the blocker: the retry now succeeds.
+        (self.folder / "photo.jpg").unlink()
+        code, _, _ = self.run_main(self.folder, "--undo")
+        self.assertEqual(code, 0)
+        self.assertEqual(self.tree(), {"photo.jpg"})
+
+
+    # -- --max-depth (v1.13.0) ------------------------------------------
+    # Depth 1 = files directly in the folder, depth 2 adds immediate
+    # subfolders, and so on (find(1) style). On its own it activates
+    # limited recursion.
+
+    def build_tree(self) -> None:
+        self.make_file("top.jpg")
+        self.make_file("sub/mid.jpg")
+        self.make_file("sub/deeper/deep.jpg")
+
+    def test_version_is_1_13_0(self) -> None:
+        self.assertEqual(organize.__version__, "1.13.0")
+
+    def test_max_depth_1_is_top_level_only(self) -> None:
+        self.build_tree()
+        code, out, _ = self.run_main(
+            self.folder, "--apply", "--recursive", "--max-depth", "1")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.tree(), {
+            "images/top.jpg", "sub/mid.jpg", "sub/deeper/deep.jpg",
+            ".organize-undo.json"})
+
+    def test_max_depth_2_adds_immediate_subfolders(self) -> None:
+        self.build_tree()
+        code, out, _ = self.run_main(
+            self.folder, "--apply", "--recursive", "--max-depth", "2")
+        self.assertEqual(code, 0, out)
+        self.assertIn("Max depth: 2", out)
+        self.assertEqual(self.tree(), {
+            "images/top.jpg", "images/mid.jpg",
+            "sub/deeper/deep.jpg", ".organize-undo.json"})
+
+    def test_max_depth_without_recursive_activates_limited_recursion(self) -> None:
+        self.build_tree()
+        code, out, _ = self.run_main(
+            self.folder, "--apply", "--max-depth", "2")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.tree(), {
+            "images/top.jpg", "images/mid.jpg",
+            "sub/deeper/deep.jpg", ".organize-undo.json"})
+
+    def test_max_depth_dry_run_lists_only_within_depth(self) -> None:
+        self.build_tree()
+        code, out, _ = self.run_main(self.folder, "--max-depth", "2")
+        self.assertEqual(code, 0, out)
+        self.assertIn("sub/mid.jpg", out)
+        self.assertNotIn("deep.jpg", out)
+        self.assertEqual(self.tree(), {
+            "top.jpg", "sub/mid.jpg", "sub/deeper/deep.jpg"})
+
+    def test_max_depth_invalid_values_exit_2(self) -> None:
+        self.build_tree()
+        for bad in ("0", "-1"):
+            code, _, err = self.run_main(
+                self.folder, "--apply", "--max-depth", bad)
+            self.assertEqual(code, 2, bad)
+            self.assertIn("--max-depth must be an integer >= 1", err)
+        for bad in ("abc", "1.5"):
+            # argparse type=int rejects these with SystemExit(2).
+            with contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit) as ctx:
+                    organize.main([str(self.folder), "--max-depth", bad])
+            self.assertEqual(ctx.exception.code, 2, bad)
+        self.assertEqual(self.tree(), {
+            "top.jpg", "sub/mid.jpg", "sub/deeper/deep.jpg"})
+
+    def test_max_depth_composes_with_exclude_only_and_copy(self) -> None:
+        self.make_file("sub/keep.jpg")
+        self.make_file("sub/skip.jpg")
+        self.make_file("sub/note.txt")
+        self.make_file("sub/deeper/deep.jpg")
+        code, out, _ = self.run_main(
+            self.folder, "--apply", "--max-depth", "2", "--copy",
+            "--only-images", "--exclude", "skip.jpg")
+        self.assertEqual(code, 0, out)
+        # Originals stay (--copy); only keep.jpg was copied.
+        self.assertEqual(self.tree(), {
+            "sub/keep.jpg", "sub/skip.jpg", "sub/note.txt",
+            "sub/deeper/deep.jpg", "images/keep.jpg",
+            ".organize-undo.json"})
+
+    def test_max_depth_composes_with_by_type_date(self) -> None:
+        f = self.make_file("sub/photo.jpg")
+        set_mtime(f, 2024, 3)
+        deep = self.make_file("sub/deeper/deep.jpg")
+        set_mtime(deep, 2024, 3)
+        code, out, _ = self.run_main(
+            self.folder, "--apply", "--max-depth", "2", "--by-type-date")
+        self.assertEqual(code, 0, out)
+        self.assertIn("images", self.dirs())
+        self.assertTrue((self.folder / "sub/deeper/deep.jpg").exists())
+        moved = [t for t in self.tree() if t.endswith("photo.jpg")]
+        self.assertEqual(len(moved), 1)
+        self.assertTrue(moved[0].startswith("images/"), moved)
+
+    def test_max_depth_limits_flatten(self) -> None:
+        self.make_file("sub/mid.jpg")
+        self.make_file("sub/deeper/deep.jpg")
+        code, out, _ = self.run_main(
+            self.folder, "--apply", "--flatten", "--max-depth", "2")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.tree(), {
+            "mid.jpg", "sub/deeper/deep.jpg", ".organize-undo.json"})
+        # sub/ still holds deeper/, so it is kept.
+        self.assertIn("sub", self.dirs())
+
+    def test_max_depth_undo_restores_and_deeper_untouched(self) -> None:
+        self.build_tree()
+        code, _, _ = self.run_main(
+            self.folder, "--apply", "--max-depth", "2")
+        self.assertEqual(code, 0)
+        code, out, _ = self.run_main(self.folder, "--undo")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.tree(), {
+            "top.jpg", "sub/mid.jpg", "sub/deeper/deep.jpg"})
+
+    def test_collect_files_max_depth_api(self) -> None:
+        self.build_tree()
+        files = organize.collect_files(self.folder, False, max_depth=2)
+        self.assertEqual(
+            {str(f.relative_to(self.folder)) for f in files},
+            {"top.jpg", "sub/mid.jpg"})
+        with self.assertRaises(ValueError):
+            organize.collect_files(self.folder, True, max_depth=0)
+
+
+    # -- --min-size overflow (v1.13.0 fix) ------------------------------
+    # A --min-size so large it overflowed to infinity (hundreds of
+    # digits, or a big number times a TB multiplier) reached int(inf)
+    # and crashed with an uncaught OverflowError traceback instead of
+    # a clean exit 2.
+
+    def test_parse_size_huge_raises_value_error(self) -> None:
+        for bad in ("9" * 400, "9" * 400 + "MB", "1" + "0" * 320 + "TB"):
+            with self.assertRaises(ValueError, msg=bad[:20]):
+                organize.parse_size(bad)
+
+    def test_min_size_huge_cli_exits_2_no_traceback(self) -> None:
+        self.make_file("photo.jpg")
+        code, _, err = self.run_main(
+            self.folder, "--apply", "--min-size", "9" * 400 + "MB")
+        self.assertEqual(code, 2)
+        self.assertIn("too large", err)
+        self.assertNotIn("Traceback", err)
+        self.assertEqual(self.tree(), {"photo.jpg"})
 
 
 if __name__ == "__main__":
