@@ -37,7 +37,12 @@ during --undo — used to be silently overwritten, because exists()
 is False for a broken symlink), --max-depth (v1.13.0: find-style
 depth cap, depth 1 = top level), and the --min-size overflow bug
 (v1.13.0 fix: a huge size overflowed to infinity and crashed with
-OverflowError instead of a clean exit 2).
+OverflowError instead of a clean exit 2), --by-owner and
+--report-only (v1.14.0), and the self-blocking destination bug
+(v1.14.0 fix: a file literally called "other" is destined for
+other/other, but mkdir("other") failed while the file itself sat
+there, so it and everything headed for other/ failed every run;
+blocker chains like "images" + "other" had the same shape).
 """
 
 from __future__ import annotations
@@ -51,6 +56,12 @@ import tempfile
 import unittest
 from datetime import datetime, timezone
 from pathlib import Path
+from unittest import mock
+
+try:
+    import pwd
+except ImportError:  # pragma: no cover - non-Unix
+    pwd = None  # type: ignore[assignment]
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -1876,8 +1887,8 @@ class OrganizeTestCase(unittest.TestCase):
         self.make_file("sub/mid.jpg")
         self.make_file("sub/deeper/deep.jpg")
 
-    def test_version_is_1_13_0(self) -> None:
-        self.assertEqual(organize.__version__, "1.13.0")
+    def test_version_is_1_14_0(self) -> None:
+        self.assertEqual(organize.__version__, "1.14.0")
 
     def test_max_depth_1_is_top_level_only(self) -> None:
         self.build_tree()
@@ -2011,6 +2022,229 @@ class OrganizeTestCase(unittest.TestCase):
         self.assertIn("too large", err)
         self.assertNotIn("Traceback", err)
         self.assertEqual(self.tree(), {"photo.jpg"})
+
+    # -- --by-owner (v1.14.0) ------------------------------------------
+    # One folder per file owner: username from pwd.getpwuid, else the
+    # numeric uid as a string.
+
+    def current_owner(self) -> str:
+        return organize.owner_folder_for_uid(os.getuid())
+
+    def test_by_owner_groups_by_owner(self) -> None:
+        self.make_file("photo.jpg")
+        self.make_file("report.pdf")
+        code, out, _ = self.run_main(self.folder, "--apply", "--by-owner")
+        self.assertEqual(code, 0, out)
+        self.assertIn("Sort by owner", out)
+        owner = self.current_owner()
+        self.assertEqual(self.tree(), {
+            f"{owner}/photo.jpg", f"{owner}/report.pdf",
+            ".organize-undo.json"})
+
+    def test_by_owner_dry_run_moves_nothing(self) -> None:
+        self.make_file("photo.jpg")
+        code, out, _ = self.run_main(self.folder, "--by-owner")
+        self.assertEqual(code, 0, out)
+        self.assertIn(f"{self.current_owner()}/photo.jpg", out)
+        self.assertEqual(self.tree(), {"photo.jpg"})
+
+    def test_by_owner_rerun_recursive_is_noop(self) -> None:
+        self.make_file("photo.jpg")
+        code, _, _ = self.run_main(self.folder, "--apply", "--by-owner")
+        self.assertEqual(code, 0)
+        code, out, _ = self.run_main(
+            self.folder, "--apply", "--by-owner", "--recursive")
+        self.assertEqual(code, 0, out)
+        self.assertIn("Nothing to organize", out)
+
+    def test_by_owner_recursive_refiles_wrong_owner_folder(self) -> None:
+        owner = self.current_owner()
+        wrong = "someone-else" if owner != "someone-else" else "other-user"
+        self.make_file(f"{wrong}/photo.jpg")
+        self.make_file(f"{owner}/nested/report.pdf")
+        code, out, _ = self.run_main(
+            self.folder, "--apply", "--by-owner", "--recursive")
+        self.assertEqual(code, 0, out)
+        # Wrong-owner file re-filed; already-sorted nested file left.
+        self.assertEqual(self.tree(), {
+            f"{owner}/photo.jpg", f"{owner}/nested/report.pdf",
+            ".organize-undo.json"})
+
+    def test_by_owner_undo_restores(self) -> None:
+        self.make_file("photo.jpg")
+        code, _, _ = self.run_main(self.folder, "--apply", "--by-owner")
+        self.assertEqual(code, 0)
+        code, out, _ = self.run_main(self.folder, "--undo")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.tree(), {"photo.jpg"})
+
+    def test_by_owner_composes_with_by_extension_and_copy(self) -> None:
+        self.make_file("photo.jpg")
+        self.make_file("report.pdf")
+        code, out, _ = self.run_main(
+            self.folder, "--apply", "--by-owner", "--by-extension",
+            "--copy")
+        self.assertEqual(code, 0, out)
+        owner = self.current_owner()
+        self.assertEqual(self.tree(), {
+            "photo.jpg", "report.pdf",
+            f"{owner}/jpg/photo.jpg", f"{owner}/pdf/report.pdf",
+            ".organize-undo.json"})
+
+    def test_by_owner_conflicts_exit_2(self) -> None:
+        self.make_file("photo.jpg")
+        for flag in ("--by-date", "--by-type-date", "--by-size",
+                     "--flatten"):
+            code, _, err = self.run_main(
+                self.folder, "--apply", "--by-owner", flag)
+            self.assertEqual(code, 2, flag)
+            self.assertIn("--by-owner", err)
+        self.assertEqual(self.tree(), {"photo.jpg"})
+
+    def test_owner_folder_falls_back_to_uid_string(self) -> None:
+        organize._owner_folder_cache.pop(424242, None)
+        if pwd is not None:
+            with mock.patch.object(
+                    organize.pwd, "getpwuid", side_effect=KeyError):
+                self.assertEqual(
+                    organize.owner_folder_for_uid(424242), "424242")
+        else:  # pragma: no cover - non-Unix
+            self.assertEqual(
+                organize.owner_folder_for_uid(424242), "424242")
+        organize._owner_folder_cache.pop(424242, None)
+
+    def test_owner_folder_sanitizes_username(self) -> None:
+        if pwd is None:
+            self.skipTest("pwd unavailable")
+        fake = mock.Mock()
+        fake.pw_name = "../evil/user"
+        organize._owner_folder_cache.pop(424243, None)
+        with mock.patch.object(
+                organize.pwd, "getpwuid", return_value=fake):
+            name = organize.owner_folder_for_uid(424243)
+        organize._owner_folder_cache.pop(424243, None)
+        self.assertNotIn("/", name)
+        self.assertFalse(name.startswith("."))
+        self.assertNotIn(name, (".", ".."))
+
+    # -- --report-only (v1.14.0) ---------------------------------------
+    # Counts/sizes per destination folder; moves nothing, no log.
+
+    def test_report_only_category_summary_moves_nothing(self) -> None:
+        self.make_file("photo.jpg", "xxxx")   # 4 B
+        self.make_file("pic.png", "yy")       # 2 B
+        self.make_file("report.pdf", "zzz")   # 3 B
+        code, out, _ = self.run_main(self.folder, "--report-only")
+        self.assertEqual(code, 0, out)
+        self.assertIn("REPORT ONLY", out)
+        self.assertIn("images: 2 file(s), 6 B", out)
+        self.assertIn("docs: 1 file(s), 3 B", out)
+        self.assertIn("Total: 3 file(s), 9 B in 2 destination", out)
+        self.assertEqual(self.tree(),
+                         {"photo.jpg", "pic.png", "report.pdf"})
+
+    def test_report_only_by_owner_and_by_date_grouping(self) -> None:
+        photo = self.make_file("photo.jpg", "xxxx")
+        set_mtime(photo, 2024, 3)
+        code, out, _ = self.run_main(
+            self.folder, "--report-only", "--by-owner")
+        self.assertEqual(code, 0, out)
+        self.assertIn(f"{self.current_owner()}: 1 file(s), 4 B", out)
+        code, out, _ = self.run_main(
+            self.folder, "--report-only", "--by-date")
+        self.assertEqual(code, 0, out)
+        label = expected_date_dir(photo).as_posix()
+        self.assertIn(f"{label}: 1 file(s), 4 B", out)
+        self.assertEqual(self.tree(), {"photo.jpg"})
+
+    def test_report_only_respects_filters_and_exclude(self) -> None:
+        self.make_file("photo.jpg", "xxxx")
+        self.make_file("skip.jpg", "yy")
+        self.make_file("report.pdf", "zzz")
+        code, out, _ = self.run_main(
+            self.folder, "--report-only", "--only-images",
+            "--exclude", "skip.jpg")
+        self.assertEqual(code, 0, out)
+        self.assertIn("images: 1 file(s), 4 B", out)
+        self.assertNotIn("docs:", out)
+        self.assertEqual(self.tree(),
+                         {"photo.jpg", "skip.jpg", "report.pdf"})
+
+    def test_report_only_flatten_and_empty(self) -> None:
+        code, out, _ = self.run_main(self.folder, "--report-only")
+        self.assertEqual(code, 0, out)
+        self.assertIn("Total: 0 file(s), 0 B in 0 destination", out)
+        self.make_file("sub/photo.jpg", "xxxx")
+        code, out, _ = self.run_main(
+            self.folder, "--report-only", "--flatten")
+        self.assertEqual(code, 0, out)
+        self.assertIn("(top level): 1 file(s), 4 B", out)
+        self.assertEqual(self.tree(), {"sub/photo.jpg"})
+
+    def test_report_only_conflicts_exit_2(self) -> None:
+        self.make_file("photo.jpg")
+        for extra in (("--apply",), ("--copy",), ("--undo",)):
+            code, _, err = self.run_main(
+                self.folder, "--report-only", *extra)
+            self.assertEqual(code, 2, extra)
+            self.assertIn("--report-only", err)
+        self.assertEqual(self.tree(), {"photo.jpg"})
+
+    # -- self-blocking destination bug (v1.14.0 fix) -------------------
+    # A file literally called "other" is destined for other/other,
+    # but mkdir("other") failed while the file itself sat there, so
+    # it and everything headed for other/ failed every run (0 moved,
+    # exit 1). Blocker chains ("images" -> other/images while
+    # "other" -> other/other) failed the same way.
+
+    def test_file_named_other_self_blocker_moves_and_undoes(self) -> None:
+        self.make_file("other", "blocker")
+        self.make_file("a.xyz", "y")
+        code, out, err = self.run_main(self.folder, "--apply")
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(self.tree(), {
+            "other/other", "other/a.xyz", ".organize-undo.json"})
+        self.assertEqual(
+            (self.folder / "other/other").read_text(), "blocker")
+        code, out, err = self.run_main(self.folder, "--undo")
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(self.tree(), {"other", "a.xyz"})
+        self.assertEqual((self.folder / "other").read_text(), "blocker")
+
+    def test_blocker_chain_images_and_other(self) -> None:
+        self.make_file("images", "img-blocker")
+        self.make_file("other", "other-blocker")
+        self.make_file("a.jpg", "z")
+        code, out, err = self.run_main(self.folder, "--apply")
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(self.tree(), {
+            "other/images", "other/other", "images/a.jpg",
+            ".organize-undo.json"})
+        code, out, err = self.run_main(self.folder, "--undo")
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(self.tree(), {"images", "other", "a.jpg"})
+
+    def test_file_named_tiny_self_blocker_by_size(self) -> None:
+        self.make_file("tiny", "x")
+        code, out, err = self.run_main(
+            self.folder, "--apply", "--by-size")
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(self.tree(), {"tiny/tiny", ".organize-undo.json"})
+        code, out, err = self.run_main(self.folder, "--undo")
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(self.tree(), {"tiny"})
+
+    def test_self_blocker_copy_still_fails_cleanly(self) -> None:
+        # --copy must keep the original, so a file "other" and a
+        # folder other/ genuinely cannot coexist: the copy fails
+        # per-file (exit 1) and the original is untouched.
+        self.make_file("other", "blocker")
+        code, _, err = self.run_main(
+            self.folder, "--apply", "--copy")
+        self.assertEqual(code, 1)
+        self.assertNotIn("Traceback", err)
+        self.assertEqual(self.tree(), {"other"})
+        self.assertEqual((self.folder / "other").read_text(), "blocker")
 
 
 if __name__ == "__main__":

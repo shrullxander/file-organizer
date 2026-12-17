@@ -53,6 +53,8 @@ Usage:
     python organize.py <folder> --apply --copy   # copy into categories, keep originals
     python organize.py <folder> --apply --recursive --max-depth 2
     # only the top level and its immediate subfolders (see --max-depth)
+    python organize.py <folder> --apply --by-owner  # folder per file owner
+    python organize.py <folder> --report-only       # counts/sizes, move nothing
 
 --flatten moves every file sitting in a subfolder (at any depth) up to
 the folder's top level, renaming on collision exactly like the category
@@ -209,6 +211,34 @@ undo reverses whatever the log records. N must be an integer >= 1;
 anything else (0, -1, 1.5, "abc") is rejected with exit 2 before
 anything moves.
 
+--by-owner sorts by file owner instead of by type: each file goes to
+<folder>/<owner>/, where <owner> is the username for the file's uid
+(pwd.getpwuid), falling back to the numeric uid as a string when the
+uid has no passwd entry (or pwd is unavailable). A username is never
+used as a path: separators and leading dots are sanitized away, so an
+owner folder is always one plain folder directly inside <folder>. It
+composes with --by-extension (<owner>/<ext>/), --recursive, --copy,
+--exclude, the --only-* filters, --min-size, --rename-pattern,
+--max-depth and dry-run, and every --apply run writes the same undo
+log, so --undo reverses a --by-owner run exactly like any other. It
+cannot be combined with --by-date, --by-type-date, --by-size (each
+already chooses the whole sort) or --flatten: those combinations
+exit 2 before anything moves. Re-runs are no-ops for files already
+in their owner's folder; a file sitting in a different owner's
+folder is still collected in --recursive mode and re-filed. A file
+whose owner cannot be read (stat fails) is skipped with a warning.
+
+--report-only prints a summary instead of a move plan: how many
+files, and how many bytes in total, would land in each destination
+folder under the chosen sort mode and filters (per category by
+default, per YYYY/MM with --by-date, per owner with --by-owner, per
+bucket with --by-size, finer with --by-extension, the top level with
+--flatten). It moves and copies nothing and writes no undo log, so
+combining it with --apply, --copy or --undo is refused (exit 2) —
+those flags would promise an action the report deliberately does
+not take. Every other option composes, because they only decide
+which files the summary counts.
+
 Every --apply run records its moves in <folder>/.organize-undo.json
 (or the path given with --log). --undo reads that log and moves each
 file back to where it came from (or, for a --copy run, deletes the
@@ -220,6 +250,7 @@ from __future__ import annotations
 import argparse
 import fnmatch
 import hashlib
+import heapq
 import json
 import math
 import os
@@ -230,7 +261,12 @@ import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
-__version__ = "1.13.0"
+try:
+    import pwd
+except ImportError:  # e.g. Windows — owner falls back to the uid
+    pwd = None  # type: ignore[assignment]
+
+__version__ = "1.14.0"
 
 # Extension -> category. Extensions are matched case-insensitively.
 CATEGORIES: dict[str, set[str]] = {
@@ -276,6 +312,44 @@ def category_for(path: Path) -> str:
         if ext in extensions:
             return category
     return FALLBACK_CATEGORY
+
+
+# uid -> owner folder name, cached: a folder full of one owner's files
+# should not hit the passwd database once per file.
+_owner_folder_cache: dict[int, str] = {}
+
+
+def owner_folder_for_uid(uid: int) -> str:
+    """Folder name for a uid: its username, else the uid as a string.
+
+    The username comes from pwd.getpwuid; a uid with no passwd entry
+    (KeyError), an out-of-range uid, or a platform without pwd falls
+    back to str(uid). A username is never trusted as a path: path
+    separators become "_" and leading dots are stripped, so the
+    result is always one plain folder name — never "." / "..", never
+    a nested path, and never a hidden folder (which the recursive
+    walk would then skip as a hidden directory). A username that
+    sanitizes away to nothing falls back to the uid string too.
+    """
+    cached = _owner_folder_cache.get(uid)
+    if cached is not None:
+        return cached
+    name = ""
+    if pwd is not None:
+        try:
+            name = pwd.getpwuid(uid).pw_name
+        except (KeyError, OverflowError, OSError):
+            name = ""
+    name = name.replace("/", "_").replace("\\", "_").strip().lstrip(".")
+    if not name or name in (".", ".."):
+        name = str(uid)
+    _owner_folder_cache[uid] = name
+    return name
+
+
+def owner_folder(path: Path) -> str:
+    """Return the --by-owner folder name for a file, from its owner uid."""
+    return owner_folder_for_uid(path.stat().st_uid)
 
 
 def extension_folder(path: Path) -> str:
@@ -556,6 +630,7 @@ def collect_files(
     skip_paths: set[Path] | frozenset[Path] | None = None,
     min_size: int | None = None,
     max_depth: int | None = None,
+    by_owner: bool = False,
 ) -> list[Path]:
     """Collect the files to organize (top level, or all levels if recursive).
 
@@ -686,7 +761,21 @@ def collect_files(
         # In --flatten mode this check is skipped: the destination is
         # the top level, so no file can already be "in" it.
         if not flatten:
-            if by_type_date:
+            if by_owner:
+                # Destination is <owner>/<name> (plus an optional
+                # <ext> level with --by-extension). Only a file
+                # already under its OWN owner's folder is sorted; a
+                # file in someone else's folder is collected and
+                # re-filed. If the owner cannot be read, collect the
+                # file anyway — plan_moves() warns and skips it.
+                if len(rel_parts) >= 2:
+                    try:
+                        already_sorted = rel_parts[0] == owner_folder(entry)
+                    except OSError:
+                        already_sorted = False
+                    if already_sorted:
+                        continue
+            elif by_type_date:
                 # Destination is <category>/YYYY/MM/<name> (plus an
                 # optional <ext> level with --by-extension, which
                 # still starts with those three components). Only a
@@ -739,6 +828,57 @@ def print_rename_report(renamed: list[tuple[Path, Path]], folder: Path) -> None:
         print(f"  {src.name}  ->  {dest.relative_to(folder)}")
 
 
+def report_rows(
+    folder: Path, moves: list[tuple[Path, Path]]
+) -> list[tuple[str, int, int]]:
+    """Summarize planned moves per destination folder (--report-only).
+
+    Returns (destination label, file count, total bytes) rows sorted
+    by label; the label is the destination folder relative to
+    ``folder`` ("images", "2024/03", an owner name, ...), or
+    "(top level)" for --flatten. A file whose size cannot be read
+    still counts, with 0 bytes, and a warning — the report must not
+    abort over one unreadable file.
+    """
+    totals: dict[str, list[int]] = {}
+    for src, dest in moves:
+        rel_dir = dest.parent.relative_to(folder).as_posix()
+        label = "(top level)" if rel_dir == "." else rel_dir
+        row = totals.setdefault(label, [0, 0])
+        row[0] += 1
+        try:
+            row[1] += src.stat().st_size
+        except OSError as exc:
+            print(
+                f"  warning: could not read size of {src.name}: {exc}",
+                file=sys.stderr,
+            )
+    return [
+        (label, count, size)
+        for label, (count, size) in sorted(totals.items())
+    ]
+
+
+def print_report_only(folder: Path, moves: list[tuple[Path, Path]]) -> None:
+    """Print the --report-only summary: counts/sizes per destination.
+
+    Nothing is moved or copied and no undo log is written; this is
+    the whole output of a --report-only run (after the usual option
+    header lines).
+    """
+    print("REPORT ONLY — no files will be moved or copied, "
+          "and no undo log will be written.")
+    rows = report_rows(folder, moves)
+    total_count = 0
+    total_size = 0
+    for label, count, size in rows:
+        print(f"  {label}: {count} file(s), {format_size(size)}")
+        total_count += count
+        total_size += size
+    print(f"\nTotal: {total_count} file(s), {format_size(total_size)} "
+          f"in {len(rows)} destination folder(s).")
+
+
 def files_identical(a: Path, b: Path) -> bool:
     """True if both are regular files (not symlinks) with identical bytes.
 
@@ -769,7 +909,7 @@ def files_identical(a: Path, b: Path) -> bool:
 def plan_moves(
     folder: Path, files: list[Path], by_date: bool = False, flatten: bool = False,
     by_extension: bool = False, by_size: bool = False,
-    by_type_date: bool = False,
+    by_type_date: bool = False, by_owner: bool = False,
     rename_pattern: str | None = None, copy: bool = False,
 ) -> tuple[list[tuple[Path, Path]], list[tuple[Path, Path]]]:
     """Map each source file to its destination, applying the no-overwrite rule.
@@ -787,6 +927,8 @@ def plan_moves(
     first, then year/month of the mtime.
     --by-size mode: <folder>/<bucket>/<name>, from the file's size
     (tiny/small/medium/large).
+    --by-owner mode: <folder>/<owner>/<name>, from the file's owner
+    uid (username, else the uid as a string; see owner_folder).
     --flatten mode: <folder>/<name> — every file goes to the top level.
     --by-extension adds one level inside the destination folder:
     <folder>/<category>/<ext>/<name> (or <folder>/YYYY/MM/<ext>/<name>
@@ -856,6 +998,17 @@ def plan_moves(
                 )
                 continue
             dest_dir = folder / bucket
+        elif by_owner:
+            try:
+                owner = owner_folder(src)
+            except OSError as exc:
+                print(
+                    f"  warning: skipping {src.name} — "
+                    f"could not read file owner: {exc}",
+                    file=sys.stderr,
+                )
+                continue
+            dest_dir = folder / owner
         else:
             dest_dir = folder / category_for(src)
         if by_extension and not flatten:
@@ -1148,6 +1301,43 @@ def do_undo(log_path: Path) -> int:
             # and the undo never completed. Only an *empty* directory
             # is removed; a non-empty one (or a real file) still blocks
             # the restore, as before.
+            if (
+                original.is_dir()
+                and not original.is_symlink()
+                and current.is_relative_to(original)
+            ):
+                # Self-blocker restore: a file called "other" was
+                # organized to other/other, so the directory now
+                # sitting at its original path contains the file
+                # itself and can never be rmdir'd empty. Stage the
+                # file aside, remove the directory, then put the
+                # file back under its original name. If the
+                # directory holds other files too, rmdir fails:
+                # put the staged file back and fall through to the
+                # usual "already exists" skip (a later --undo retry
+                # succeeds once the other entries are restored).
+                staging = unique_destination(
+                    original.parent / ".organize-staging-undo"
+                )
+                try:
+                    shutil.move(str(current), str(staging))
+                    original.rmdir()
+                    shutil.move(str(staging), str(original))
+                except OSError:
+                    if os.path.lexists(staging) and not os.path.lexists(current):
+                        try:
+                            shutil.move(str(staging), str(current))
+                        except OSError:
+                            print(
+                                f"error: could not restore staged file "
+                                f"{staging} -> {current}; "
+                                f"the file is left at {staging}",
+                                file=sys.stderr,
+                            )
+                else:
+                    print(f"  {current.name}  ->  {original}")
+                    restored += 1
+                    continue
             if original.is_dir() and not original.is_symlink():
                 try:
                     original.rmdir()
@@ -1206,8 +1396,11 @@ def main(argv: list[str] | None = None) -> int:
             "(or, with --by-date, by year/month of modification date; "
             "or, with --by-type-date, by type then year/month; "
             "or, with --by-size, by file size into tiny/small/medium/large; "
+            "or, with --by-owner, by file owner; "
             "or, with --flatten, pull files out of subfolders to the "
-            "top level). With --rename-pattern, rename each file while "
+            "top level). With --report-only, print counts/sizes per "
+            "destination folder and move nothing. "
+            "With --rename-pattern, rename each file while "
             "it is organized ({name}, {ext}, {date}, {counter}). "
             "Dry-run by default; use --apply to actually move files."
         ),
@@ -1278,6 +1471,23 @@ def main(argv: list[str] | None = None) -> int:
         help="sort by file size into tiny/ (<100 KiB), small/ (<1 MiB), "
              "medium/ (<10 MiB) or large/ (10 MiB and up) folders instead "
              "of by type; cannot be combined with --by-date or --flatten",
+    )
+    parser.add_argument(
+        "--by-owner",
+        action="store_true",
+        help="sort by file owner into <owner>/ folders (the username "
+             "for the file's uid, else the numeric uid); composes "
+             "with --by-extension (<owner>/<ext>/), --recursive, "
+             "--copy and the filters; cannot be combined with "
+             "--by-date, --by-type-date, --by-size or --flatten",
+    )
+    parser.add_argument(
+        "--report-only",
+        action="store_true",
+        help="print a summary only: file counts and total sizes per "
+             "destination folder under the chosen sort mode and "
+             "filters; moves and copies nothing and writes no undo "
+             "log; cannot be combined with --apply, --copy or --undo",
     )
     parser.add_argument(
         "--by-extension",
@@ -1362,6 +1572,11 @@ def main(argv: list[str] | None = None) -> int:
         if args.apply:
             print("error: --undo and --apply cannot be combined", file=sys.stderr)
             return 2
+        if args.report_only:
+            print("error: --undo and --report-only cannot be combined "
+                  "(--report-only only summarizes an organize run; "
+                  "it does not undo one)", file=sys.stderr)
+            return 2
         if args.copy:
             # Whether a run copied or moved is recorded in the undo
             # log itself; --copy here could only mislead (it does not
@@ -1377,6 +1592,33 @@ def main(argv: list[str] | None = None) -> int:
         # only ever held the filtered moves.
         return do_undo(log_path)
 
+    if args.report_only and args.apply:
+        print("error: --report-only and --apply cannot be combined "
+              "(--report-only moves nothing; drop --apply for the "
+              "summary, or drop --report-only to move files)",
+              file=sys.stderr)
+        return 2
+    if args.report_only and args.copy:
+        print("error: --report-only and --copy cannot be combined "
+              "(--report-only copies nothing)", file=sys.stderr)
+        return 2
+    if args.by_owner and args.by_date:
+        print("error: --by-owner and --by-date cannot be combined "
+              "(both choose how files are sorted)", file=sys.stderr)
+        return 2
+    if args.by_owner and args.by_type_date:
+        print("error: --by-owner and --by-type-date cannot be combined "
+              "(both choose how files are sorted)", file=sys.stderr)
+        return 2
+    if args.by_owner and args.by_size:
+        print("error: --by-owner and --by-size cannot be combined "
+              "(both choose how files are sorted)", file=sys.stderr)
+        return 2
+    if args.by_owner and args.flatten:
+        print("error: --by-owner and --flatten cannot be combined "
+              "(--flatten pulls files to the top level, leaving no "
+              "owner folder to sort into)", file=sys.stderr)
+        return 2
     if args.copy and args.flatten:
         # Flattening's point is emptying subfolders and removing them;
         # copying to the top level empties nothing, and removing the
@@ -1444,8 +1686,12 @@ def main(argv: list[str] | None = None) -> int:
         skip_paths={log_path.resolve()},
         min_size=min_size,
         max_depth=args.max_depth,
+        by_owner=args.by_owner,
     )
     if not files:
+        if args.report_only:
+            print_report_only(folder, [])
+            return 0
         if args.flatten:
             print(f"Nothing to flatten in {folder}")
         else:
@@ -1477,6 +1723,10 @@ def main(argv: list[str] | None = None) -> int:
         print("Sort by size: tiny/ (<100 KiB), small/ (<1 MiB), "
               "medium/ (<10 MiB), large/ (10 MiB and up).")
 
+    if args.by_owner:
+        print("Sort by owner: one folder per file owner "
+              "(username, else numeric uid).")
+
     if args.rename_pattern is not None:
         print(f"Rename pattern: {args.rename_pattern} "
               "({name}=stem, {ext}=suffix, {date}=mtime YYYY-MM-DD, "
@@ -1501,6 +1751,7 @@ def main(argv: list[str] | None = None) -> int:
             by_extension=args.by_extension,
             by_size=args.by_size,
             by_type_date=args.by_type_date,
+            by_owner=args.by_owner,
             rename_pattern=args.rename_pattern,
             copy=args.copy,
         )
@@ -1508,6 +1759,12 @@ def main(argv: list[str] | None = None) -> int:
         # --rename-pattern produced an empty file name for some file.
         print(f"error: {exc}", file=sys.stderr)
         return 2
+
+    if args.report_only:
+        # Summary only: no moves, no copies, no undo log — regardless
+        # of collisions or blockers the plan noticed.
+        print_report_only(folder, moves)
+        return 0
 
     if not args.flatten and not args.copy:
         # (In --copy mode the blocker is copied, not moved away, so it
@@ -1525,12 +1782,61 @@ def main(argv: list[str] | None = None) -> int:
         # stable, so the order of the remaining moves is unchanged.
         # (A same-named file that is NOT being moved — excluded, or a
         # dotfile — still blocks its folder; that stays a per-file
-        # error, as before.)
+        # error, as before.) Ordering alone is not enough, though: a
+        # blocker can block ITSELF — a file literally called "other"
+        # is destined for other/other, and mkdir("other") fails while
+        # the file itself sits there, so it (and everything else
+        # headed for other/) failed every run. Blocker chains had the
+        # same shape ("images" -> other/images while "other" ->
+        # other/other). So on --apply, top-level blockers are first
+        # staged aside to a temporary dotfile name in the same
+        # folder, then moved from there to their real destination;
+        # the undo log still records original -> destination. In
+        # --copy mode there is no staging: the original must stay,
+        # so a file and a folder with the same name genuinely cannot
+        # coexist and those copies keep failing per-file.
         dest_top_names = {
             dest.relative_to(folder).parts[0] for _src, dest in moves
         }
         moves.sort(key=lambda move: 0 if move[0].name in dest_top_names
                    else 1)
+        # Order blocker chains by dependency: "images" -> other/images
+        # must run after "other" -> other/other, so the undo log
+        # (reversed by --undo) restores them in the opposite order.
+        # A move depends on the top-level blocker whose name is its
+        # destination's top folder (never on itself — self-blockers
+        # are staged aside below). Cycles (a file "2024" headed for
+        # 2025/... while "2025" heads for 2024/...) keep their
+        # relative order; staging still lets the apply succeed, and
+        # --undo then needs a retry for the cyclic entry.
+        blocker_index = {
+            src.name: index
+            for index, (src, _dest) in enumerate(moves)
+            if src.parent == folder and src.name in dest_top_names
+        }
+        dependents: dict[int, list[int]] = {}
+        indegree = [0] * len(moves)
+        for index, (_src, dest) in enumerate(moves):
+            blocker = blocker_index.get(dest.relative_to(folder).parts[0])
+            if blocker is not None and blocker != index:
+                dependents.setdefault(blocker, []).append(index)
+                indegree[index] += 1
+        ready = [i for i, degree in enumerate(indegree) if degree == 0]
+        heapq.heapify(ready)
+        ordered: list[tuple[Path, Path]] = []
+        placed = [False] * len(moves)
+        while ready:
+            index = heapq.heappop(ready)
+            placed[index] = True
+            ordered.append(moves[index])
+            for dependent in dependents.get(index, []):
+                indegree[dependent] -= 1
+                if indegree[dependent] == 0:
+                    heapq.heappush(ready, dependent)
+        ordered.extend(
+            move for index, move in enumerate(moves) if not placed[index]
+        )
+        moves = ordered
 
     verb = "copied" if args.copy else "moved"
     if not args.apply:
@@ -1548,9 +1854,34 @@ def main(argv: list[str] | None = None) -> int:
             )
         return 0
 
+    # Stage top-level blocker files aside (see above) so their own
+    # destination folders can be created. staged maps the original
+    # source path to its temporary staging path; the move loop moves
+    # from the staging path but logs/prints the original.
+    staged: dict[Path, Path] = {}
+    if not args.flatten and not args.copy:
+        dest_top_names = {
+            dest.relative_to(folder).parts[0] for _src, dest in moves
+        }
+        for index, (src, _dest) in enumerate(moves):
+            if src.parent != folder or src.name not in dest_top_names:
+                continue
+            staging = unique_destination(
+                folder / f".organize-staging-{index}",
+                taken=set(staged.values()),
+            )
+            try:
+                shutil.move(str(src), str(staging))
+            except OSError as exc:
+                print(f"warning: could not stage blocker {src} aside: "
+                      f"{exc}", file=sys.stderr)
+                continue
+            staged[src] = staging
+
     moved = 0
     successful: list[tuple[Path, Path]] = []
     for src, dest in moves:
+        actual_src = staged.get(src, src)
         # NOTE: mkdir is inside the try on purpose. A regular file in the
         # target folder can have exactly the name of a destination folder
         # (e.g. a file literally called "images"), and then mkdir raises
@@ -1563,13 +1894,33 @@ def main(argv: list[str] | None = None) -> int:
             if args.copy:
                 # copy2 preserves metadata (mtime), so a --by-date
                 # re-sort of the copies sees the original dates.
-                shutil.copy2(str(src), str(dest))
+                shutil.copy2(str(actual_src), str(dest))
             else:
-                shutil.move(str(src), str(dest))
+                shutil.move(str(actual_src), str(dest))
         except OSError as exc:
             print(f"error: could not {'copy' if args.copy else 'move'} "
                   f"{src} -> {dest}: {exc}", file=sys.stderr)
+            if src in staged:
+                # Put a staged blocker back where it came from when
+                # that name is still free; if its destination folder
+                # was created in the meantime the name is taken by a
+                # directory, so say exactly where the file was left
+                # instead of silently renaming it.
+                staging = staged.pop(src)
+                if not os.path.lexists(src):
+                    try:
+                        shutil.move(str(staging), str(src))
+                    except OSError as restore_exc:
+                        print(f"error: could not restore staged file "
+                              f"{staging} -> {src}: {restore_exc}; "
+                              f"the file is left at {staging}",
+                              file=sys.stderr)
+                else:
+                    print(f"error: staged file left at {staging} "
+                          f"(its original name {src} is now taken)",
+                          file=sys.stderr)
             continue
+        staged.pop(src, None)
         print(f"  {src.relative_to(folder)}  ->  {dest.relative_to(folder)}")
         moved += 1
         successful.append((src, dest))

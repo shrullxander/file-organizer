@@ -5,9 +5,12 @@ A tiny, safe CLI that sorts a folder's files into subfolders by type:
 With `--by-date` it sorts by modification date instead, into
 `YYYY/MM` folders; with `--by-type-date` it does both — category
 first, then `YYYY/MM` inside it (`images/2024/03/photo.jpg`). With `--by-size` it sorts by file size instead,
-into `tiny`/`small`/`medium`/`large` folders. With `--flatten` it does
+into `tiny`/`small`/`medium`/`large` folders. With `--by-owner` it
+sorts into one folder per file owner. With `--flatten` it does
 the opposite: it pulls every file out of subfolders back to the top
-level and removes the directories left empty.
+level and removes the directories left empty. With `--report-only`
+it just prints counts and total sizes per destination folder and
+moves nothing.
 
 Python 3.10+, standard library only — nothing to install.
 
@@ -53,11 +56,19 @@ Other safety guarantees:
 - **A blocked destination is a clean error, not a crash.** If a regular
   file in the folder happens to have exactly the name of a destination
   folder (e.g. a file literally called `images`), it is moved out of
-  the way first, so the files that go there still land. Only a
+  the way first, so the files that go there still land. That includes
+  a file that blocks *itself* — a file literally called `other` is
+  destined for `other/other`, so it is staged aside to a temporary
+  name while its folder is created, then moved in (the undo log
+  still records `other` → `other/other`, and `--undo` stages it back
+  out the same way). Blocker chains (`images` → `other/images` while
+  `other` → `other/other`) are ordered by dependency. Only a
   same-named file that is *not* being moved at all (excluded with
   `--exclude`, or a dotfile) still blocks its folder: those moves are
   reported as failed and the run continues with the rest; the moves
-  that did succeed are still recorded in the undo log.
+  that did succeed are still recorded in the undo log. In `--copy`
+  mode the original must stay, so a file `other` and a folder
+  `other/` genuinely cannot coexist and those copies fail per-file.
 
 ## Usage
 
@@ -110,6 +121,13 @@ python organize.py /path/to/messy-folder --apply --copy
 
 # Limit traversal depth (depth 1 = top level only, 2 = + immediate subfolders)
 python organize.py /path/to/messy-folder --apply --recursive --max-depth 2
+
+# Sort by file owner (one folder per owner username)
+python organize.py /path/to/messy-folder --apply --by-owner
+
+# Report only: counts and total sizes per destination, move nothing
+python organize.py /path/to/messy-folder --report-only
+python organize.py /path/to/messy-folder --report-only --by-owner
 
 # Undo the last --apply run (moves every file back where it came from;
 # after a --copy run it deletes the copies instead)
@@ -263,6 +281,65 @@ folder to subdivide by extension.
 python organize.py /path/to/messy-folder --apply --by-extension
 python organize.py /path/to/messy-folder --apply --by-date --by-extension
 ```
+
+## Sort by owner (`--by-owner`)
+
+With `--by-owner`, files are grouped by owner instead of by type:
+each file goes to `<folder>/<owner>/`, where `<owner>` is the
+username for the file's uid (`pwd.getpwuid`), falling back to the
+numeric uid as a string when the uid has no passwd entry (or `pwd`
+is unavailable, e.g. on Windows). A username is never used as a
+path: separators and leading dots are sanitized away, so an owner
+folder is always one plain folder directly inside the target folder.
+
+```bash
+python organize.py /path/to/messy-folder --apply --by-owner
+python organize.py /path/to/messy-folder --apply --by-owner --by-extension
+python organize.py /path/to/messy-folder --apply --by-owner --recursive
+```
+
+Everything else works the same as category mode: dry-run is still
+the default, name collisions still get a numeric suffix, and every
+`--apply` run writes the same `.organize-undo.json` log — so
+`--undo` reverses a `--by-owner` run exactly like a category run.
+Re-running is a no-op for files already in their owner's folder;
+with `--recursive`, a file sitting in a different owner's folder is
+still collected and re-filed. It composes with `--by-extension`
+(`<owner>/<ext>/`), `--recursive`, `--copy`, `--exclude`, the
+`--only-*` filters, `--min-size`, `--rename-pattern`, `--max-depth`
+and dry-run. It cannot be combined with `--by-date`,
+`--by-type-date`, `--by-size` (each already chooses the whole sort)
+or `--flatten` — those combinations exit 2 before anything moves.
+A file whose owner cannot be read is skipped with a warning.
+
+## Report only (`--report-only`)
+
+`--report-only` prints a summary instead of a move plan: how many
+files, and how many bytes in total, would land in each destination
+folder under the chosen sort mode and filters.
+
+```bash
+python organize.py /path/to/messy-folder --report-only
+python organize.py /path/to/messy-folder --report-only --by-date
+python organize.py /path/to/messy-folder --report-only --by-owner --recursive
+```
+
+```
+REPORT ONLY — no files will be moved or copied, and no undo log will be written.
+  docs: 1 file(s), 3 B
+  images: 2 file(s), 6 B
+
+Total: 3 file(s), 9 B in 2 destination folder(s).
+```
+
+Grouping follows the sort mode: per category by default, per
+`YYYY/MM` with `--by-date`, per owner with `--by-owner`, per bucket
+with `--by-size`, finer with `--by-extension`, and the top level
+with `--flatten`. Filters (`--only-*`, `--exclude`, `--min-size`,
+`--recursive`, `--max-depth`) decide which files are counted. It
+moves and copies nothing and writes no undo log, so combining it
+with `--apply`, `--copy` or `--undo` is refused (exit 2) — those
+flags would promise an action the report deliberately does not take.
 
 ## Rename files while organizing (`--rename-pattern`)
 
@@ -547,7 +624,9 @@ The category is decided by the file extension (case-insensitive):
   exception: it sorts by last-modification time, local time, and ignores
   the extension. A file whose mtime cannot be read — including a
   timestamp so far out of range that it cannot be represented as a
-  date — is skipped with a warning instead of aborting the run.)
+  date — is skipped with a warning instead of aborting the run.
+  `--by-owner` likewise uses the owner uid, and `--by-size` the
+  file size.)
 - **Recursive mode skips destination folders**, but a file already inside a
   non-category subfolder is moved up into the top-level category folder —
   its original subfolder is left behind (empty subfolders are not removed;
