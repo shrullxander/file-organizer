@@ -6,7 +6,10 @@ With `--by-date` it sorts by modification date instead, into
 `YYYY/MM` folders; with `--by-type-date` it does both — category
 first, then `YYYY/MM` inside it (`images/2024/03/photo.jpg`). With `--by-size` it sorts by file size instead,
 into `tiny`/`small`/`medium`/`large` folders. With `--by-owner` it
-sorts into one folder per file owner. With `--flatten` it does
+sorts into one folder per file owner, and with `--by-permission`
+into `private`/`executable`/`read-only`/`writable` folders by
+permission bits. With `--watch` it keeps polling and files new
+files as they appear. With `--flatten` it does
 the opposite: it pulls every file out of subfolders back to the top
 level and removes the directories left empty. With `--report-only`
 it just prints counts and total sizes per destination folder and
@@ -124,6 +127,13 @@ python organize.py /path/to/messy-folder --apply --recursive --max-depth 2
 
 # Sort by file owner (one folder per owner username)
 python organize.py /path/to/messy-folder --apply --by-owner
+
+# Sort by permission bits (private/executable/read-only/writable)
+python organize.py /path/to/messy-folder --apply --by-permission
+
+# Watch: keep organizing new files as they appear (Ctrl-C stops)
+python organize.py /path/to/messy-folder --apply --watch
+python organize.py /path/to/messy-folder --apply --watch --watch-interval 5
 
 # Report only: counts and total sizes per destination, move nothing
 python organize.py /path/to/messy-folder --report-only
@@ -312,6 +322,83 @@ and dry-run. It cannot be combined with `--by-date`,
 or `--flatten` — those combinations exit 2 before anything moves.
 A file whose owner cannot be read is skipped with a warning.
 
+## Sort by permission (`--by-permission`)
+
+With `--by-permission`, files are grouped by their POSIX permission
+bits instead of by type. Each file lands in exactly one folder,
+checked in this order:
+
+| Folder | Rule | Examples |
+|---|---|---|
+| `private` | no group/other permission at all | `0600`, `0700`, `0400` |
+| `executable` | any execute bit set | `0755`, `0775`, `0711` |
+| `read-only` | no write bit anywhere | `0444`, `0440` |
+| `writable` | everything else | `0644`, `0664`, `0666` |
+
+The order matters: a `0700` script is `private`, not `executable`,
+because nobody else can even see it. Only the low 9 permission bits
+count — setuid/setgid/sticky bits don't change the class.
+
+```bash
+python organize.py /path/to/messy-folder --apply --by-permission
+python organize.py /path/to/messy-folder --apply --by-permission --by-extension
+python organize.py /path/to/messy-folder --apply --by-permission --recursive
+```
+
+Everything else works the same as category mode: dry-run is still
+the default, name collisions still get a numeric suffix, and every
+`--apply` run writes the same `.organize-undo.json` log — so
+`--undo` reverses a `--by-permission` run exactly like a category
+run. Re-running is a no-op for files already in their class folder;
+with `--recursive`, a file in the wrong class folder (its mode
+changed, or it was filed by hand) is still collected and re-filed.
+It composes with `--by-extension` (`<class>/<ext>/`), `--recursive`,
+`--copy`, `--exclude`, the `--only-*` filters, `--min-size`,
+`--rename-pattern`, `--max-depth`, `--report-only` and dry-run. It
+cannot be combined with `--by-date`, `--by-type-date`, `--by-size`,
+`--by-owner` (each already chooses the whole sort) or `--flatten` —
+those combinations exit 2 before anything moves. A file whose mode
+cannot be read is skipped with a warning. On Windows the mode bits
+are synthetic (read-only files report about `0444`, everything else
+about `0666`), so files land in `read-only` or `writable` there.
+
+## Watch mode (`--watch`)
+
+With `--watch`, the tool keeps organizing: it polls the folder every
+`--watch-interval` seconds (default 2) and files new files as they
+appear, using whatever sort mode and filters you chose. Ctrl-C
+stops it cleanly (exit 0).
+
+```bash
+python organize.py /path/to/downloads --apply --watch
+python organize.py /path/to/downloads --apply --watch --by-permission --watch-interval 5
+python organize.py /path/to/downloads --apply --watch --recursive --exclude "*.part"
+```
+
+- `--watch` requires `--apply` — without it, watching would just
+  re-print the same dry-run plan forever. It cannot be combined
+  with `--undo`, `--report-only` or `--copy` (copy originals never
+  leave, so every poll would re-check the same files).
+  `--watch-interval` must be a positive number of seconds and only
+  makes sense with `--watch`.
+- Polling is deliberate: standard library only, no platform
+  file-event dependency. A 2-second poll is plenty for a downloads
+  folder and costs nothing measurable.
+- The watch cannot loop on its own output: destination folders are
+  skipped exactly as in a normal re-run, and the undo log (the
+  dotfile default, or your `--log` path inside the folder) is
+  never organized.
+- Each poll that moves files writes the usual undo log, so `--undo`
+  after stopping reverses the most recent poll that moved
+  something — not the whole watch session.
+- A file is filed as soon as a poll sees it, so a file still being
+  written (a download in progress) can be moved mid-write. Use
+  `--exclude` for partial-download suffixes (`--exclude "*.part"`,
+  `"*.crdownload"`), or watch a folder downloads only land in when
+  complete.
+- A file whose move keeps failing is retried (and reported) on
+  every poll until it succeeds or is removed.
+
 ## Report only (`--report-only`)
 
 `--report-only` prints a summary instead of a move plan: how many
@@ -333,8 +420,9 @@ Total: 3 file(s), 9 B in 2 destination folder(s).
 ```
 
 Grouping follows the sort mode: per category by default, per
-`YYYY/MM` with `--by-date`, per owner with `--by-owner`, per bucket
-with `--by-size`, finer with `--by-extension`, and the top level
+`YYYY/MM` with `--by-date`, per owner with `--by-owner`, per
+permission class with `--by-permission`, per bucket with
+`--by-size`, finer with `--by-extension`, and the top level
 with `--flatten`. Filters (`--only-*`, `--exclude`, `--min-size`,
 `--recursive`, `--max-depth`) decide which files are counted. It
 moves and copies nothing and writes no undo log, so combining it
@@ -489,7 +577,10 @@ A pattern is a glob, matched case-insensitively against two things:
 - the file's **name** — `*.tmp` skips every temp file, `backup*` skips
   anything starting with `backup`;
 - the file's **path relative to the folder** — `sub/*.jpg` skips only the
-  jpgs under `sub/`, while a top-level `photo.jpg` is still organized.
+  jpgs directly under `sub/` (a `*` never crosses a `/`, so
+  `sub/deep/b.jpg` is still organized), while `sub/**/*.jpg` skips
+  them at any depth under `sub/`. A top-level `photo.jpg` is still
+  organized either way.
 
 It composes with everything else: `--only-images --exclude "*.tmp"`
 organizes images except the temp ones, `--by-date --exclude "*.tmp"`
@@ -625,8 +716,8 @@ The category is decided by the file extension (case-insensitive):
   the extension. A file whose mtime cannot be read — including a
   timestamp so far out of range that it cannot be represented as a
   date — is skipped with a warning instead of aborting the run.
-  `--by-owner` likewise uses the owner uid, and `--by-size` the
-  file size.)
+  `--by-owner` likewise uses the owner uid, `--by-size` the file
+  size, and `--by-permission` the permission bits.)
 - **Recursive mode skips destination folders**, but a file already inside a
   non-category subfolder is moved up into the top-level category folder —
   its original subfolder is left behind (empty subfolders are not removed;

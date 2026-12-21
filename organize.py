@@ -54,6 +54,8 @@ Usage:
     python organize.py <folder> --apply --recursive --max-depth 2
     # only the top level and its immediate subfolders (see --max-depth)
     python organize.py <folder> --apply --by-owner  # folder per file owner
+    python organize.py <folder> --apply --by-permission  # private/executable/read-only/writable
+    python organize.py <folder> --apply --watch     # keep organizing new files (Ctrl-C stops)
     python organize.py <folder> --report-only       # counts/sizes, move nothing
 
 --flatten moves every file sitting in a subfolder (at any depth) up to
@@ -228,15 +230,61 @@ in their owner's folder; a file sitting in a different owner's
 folder is still collected in --recursive mode and re-filed. A file
 whose owner cannot be read (stat fails) is skipped with a warning.
 
+--by-permission sorts by POSIX permission bits instead of by type:
+each file goes to exactly one of four folders, checked in this
+order — private/ (no group/other permission at all, e.g. 0600,
+0700, 0400), executable/ (any execute bit, e.g. 0755), read-only/
+(no write bit anywhere, e.g. 0444), writable/ (everything else,
+e.g. the usual 0644). The order matters: a 0700 script is private,
+not executable, because nobody else can even see it. It composes
+with --by-extension (<class>/<ext>/), --recursive, --copy,
+--exclude, the --only-* filters, --min-size, --rename-pattern,
+--max-depth, --report-only and dry-run, and every --apply run
+writes the same undo log, so --undo reverses it exactly like any
+other mode. It cannot be combined with --by-date, --by-type-date,
+--by-size, --by-owner (each already chooses the whole sort) or
+--flatten: those combinations exit 2 before anything moves.
+Re-runs are no-ops for files already in their class folder; a file
+in the wrong class folder (its mode changed, or it was filed by
+hand) is still collected in --recursive mode and re-filed. A file
+whose mode cannot be read (stat fails) is skipped with a warning.
+On Windows the mode bits are synthetic (roughly: read-only files
+report 0444, everything else 0666), so files land in read-only/
+or writable/ there — the classification still works, it just has
+less to distinguish.
+
+--watch keeps organizing: it runs the chosen organize repeatedly,
+polling every --watch-interval seconds (default 2), so files that
+appear in the folder are filed as they arrive. Ctrl-C stops it
+cleanly (exit 0). It requires --apply — watching without moving
+anything would just re-print the same dry-run plan forever — and
+cannot be combined with --undo, --report-only or --copy (copy
+originals never leave, so every poll would re-check the same
+files). --watch-interval must be a positive number of seconds and
+only makes sense with --watch. Polling is deliberate: standard
+library only, no platform file-event dependency. The watch cannot
+loop on its own output: destination folders are skipped exactly
+as in a normal re-run, and the undo log (dotfile by default, or
+the --log path) is never organized. Each poll that moves files
+writes the usual undo log, so --undo after stopping reverses the
+most recent poll that moved something — not the whole watch
+session. A file is filed as soon as a poll sees it, so a file
+still being written (a download in progress) can be moved
+mid-write; use --exclude for partial-download suffixes
+(e.g. --exclude "*.part") or watch a folder downloads land in
+only when complete. A file whose move keeps failing is retried
+(and reported) on every poll until it succeeds or is removed.
+
 --report-only prints a summary instead of a move plan: how many
 files, and how many bytes in total, would land in each destination
 folder under the chosen sort mode and filters (per category by
-default, per YYYY/MM with --by-date, per owner with --by-owner, per
-bucket with --by-size, finer with --by-extension, the top level with
+default, per YYYY/MM with --by-date, per owner with --by-owner,
+per permission class with --by-permission, per bucket with
+--by-size, finer with --by-extension, the top level with
 --flatten). It moves and copies nothing and writes no undo log, so
 combining it with --apply, --copy or --undo is refused (exit 2) —
-those flags would promise an action the report deliberately does
-not take. Every other option composes, because they only decide
+those flags would promise an action the report deliberately does not
+take. Every other option composes, because they only decide
 which files the summary counts.
 
 Every --apply run records its moves in <folder>/.organize-undo.json
@@ -256,8 +304,10 @@ import math
 import os
 import re
 import shutil
+import stat
 import string
 import sys
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -266,7 +316,7 @@ try:
 except ImportError:  # e.g. Windows — owner falls back to the uid
     pwd = None  # type: ignore[assignment]
 
-__version__ = "1.14.0"
+__version__ = "1.15.0"
 
 # Extension -> category. Extensions are matched case-insensitively.
 CATEGORIES: dict[str, set[str]] = {
@@ -350,6 +400,42 @@ def owner_folder_for_uid(uid: int) -> str:
 def owner_folder(path: Path) -> str:
     """Return the --by-owner folder name for a file, from its owner uid."""
     return owner_folder_for_uid(path.stat().st_uid)
+
+
+# --by-permission folder names, in classification order (see
+# permission_folder_for_mode): the first matching class wins.
+PERMISSION_FOLDER_NAMES = ("private", "executable", "read-only", "writable")
+
+
+def permission_folder_for_mode(mode: int) -> str:
+    """Return the --by-permission folder for a file's permission bits.
+
+    Exactly one class per file, checked in this order:
+    "private"    — no group/other permission at all (0600, 0700, 0400,
+                   even 0000): nobody but the owner can touch it, so
+                   that outranks everything else (a 0700 script is
+                   private, not executable).
+    "executable" — any execute bit set (0755, 0775, 0711).
+    "read-only"  — no write bit anywhere (0444, 0440).
+    "writable"   — everything else (the usual 0644, 0664, 0666).
+    Only the low 9 permission bits are consulted; setuid/setgid/
+    sticky bits do not change the class. On Windows the bits are
+    synthetic (read-only files report ~0444, the rest ~0666), so
+    files land in "read-only" or "writable" there.
+    """
+    bits = stat.S_IMODE(mode) & 0o777
+    if not bits & 0o077:
+        return "private"
+    if bits & 0o111:
+        return "executable"
+    if not bits & 0o222:
+        return "read-only"
+    return "writable"
+
+
+def permission_folder(path: Path) -> str:
+    """Return the --by-permission folder name for a file, from its mode."""
+    return permission_folder_for_mode(path.stat().st_mode)
 
 
 def extension_folder(path: Path) -> str:
@@ -601,21 +687,52 @@ def allowed_extensions(only_images: bool, only_docs: bool) -> frozenset[str] | N
     return frozenset(allowed) if allowed else None
 
 
+def _matches_path_pattern(rel_parts: list[str], pattern_parts: list[str]) -> bool:
+    """Segment-wise glob match of a relative path against a pattern.
+
+    Each pattern segment matches exactly one path segment (fnmatch
+    within the segment), except a "**" segment, which matches zero
+    or more whole segments — so ``sub/*.jpg`` matches ``sub/a.jpg``
+    but NOT ``sub/deep/b.jpg``, while ``sub/**/*.jpg`` matches both.
+    """
+    if not pattern_parts:
+        return not rel_parts
+    head, rest = pattern_parts[0], pattern_parts[1:]
+    if head == "**":
+        return any(
+            _matches_path_pattern(rel_parts[i:], rest)
+            for i in range(len(rel_parts) + 1)
+        )
+    if not rel_parts:
+        return False
+    return (
+        fnmatch.fnmatchcase(rel_parts[0], head)
+        and _matches_path_pattern(rel_parts[1:], rest)
+    )
+
+
 def matches_exclude(path: Path, folder: Path, patterns: list[str]) -> bool:
     """True if ``path`` matches any --exclude glob pattern.
 
     A pattern is matched case-insensitively (like the extension matching
     elsewhere in this tool) against the file's name (``*.tmp``,
     ``backup*``) and against its path relative to the folder, in posix
-    form (``sub/*.jpg`` excludes only the jpgs under ``sub/``).
+    form (``sub/*.jpg`` excludes only the jpgs directly under ``sub/``;
+    ``sub/**/*.jpg`` excludes them at any depth under ``sub/``). The
+    relative-path match is segment-wise: a "*" never crosses a "/".
+    (It used to be a plain fnmatch on the whole relative path, where
+    "*" does cross "/", so ``sub/*.jpg`` also excluded
+    ``sub/deep/b.jpg`` — deeper than the pattern says.)
     """
     name = path.name.lower()
-    rel = path.relative_to(folder).as_posix().lower()
-    return any(
-        fnmatch.fnmatchcase(name, pattern.lower())
-        or fnmatch.fnmatchcase(rel, pattern.lower())
-        for pattern in patterns
-    )
+    rel_parts = [part.lower() for part in path.relative_to(folder).parts]
+    for pattern in patterns:
+        pattern = pattern.lower()
+        if fnmatch.fnmatchcase(name, pattern):
+            return True
+        if _matches_path_pattern(rel_parts, pattern.split("/")):
+            return True
+    return False
 
 
 def collect_files(
@@ -631,6 +748,7 @@ def collect_files(
     min_size: int | None = None,
     max_depth: int | None = None,
     by_owner: bool = False,
+    by_permission: bool = False,
 ) -> list[Path]:
     """Collect the files to organize (top level, or all levels if recursive).
 
@@ -761,7 +879,23 @@ def collect_files(
         # In --flatten mode this check is skipped: the destination is
         # the top level, so no file can already be "in" it.
         if not flatten:
-            if by_owner:
+            if by_permission:
+                # Destination is <class>/<name> (plus an optional
+                # <ext> level with --by-extension). Only a file
+                # already under its OWN permission class is sorted;
+                # a file in the wrong class folder (mode changed
+                # since, or filed by hand) is collected and
+                # re-filed. If the mode cannot be read, collect the
+                # file anyway — plan_moves() warns and skips it.
+                if len(rel_parts) >= 2:
+                    try:
+                        already_sorted = (
+                            rel_parts[0] == permission_folder(entry))
+                    except OSError:
+                        already_sorted = False
+                    if already_sorted:
+                        continue
+            elif by_owner:
                 # Destination is <owner>/<name> (plus an optional
                 # <ext> level with --by-extension). Only a file
                 # already under its OWN owner's folder is sorted; a
@@ -910,6 +1044,7 @@ def plan_moves(
     folder: Path, files: list[Path], by_date: bool = False, flatten: bool = False,
     by_extension: bool = False, by_size: bool = False,
     by_type_date: bool = False, by_owner: bool = False,
+    by_permission: bool = False,
     rename_pattern: str | None = None, copy: bool = False,
 ) -> tuple[list[tuple[Path, Path]], list[tuple[Path, Path]]]:
     """Map each source file to its destination, applying the no-overwrite rule.
@@ -929,6 +1064,9 @@ def plan_moves(
     (tiny/small/medium/large).
     --by-owner mode: <folder>/<owner>/<name>, from the file's owner
     uid (username, else the uid as a string; see owner_folder).
+    --by-permission mode: <folder>/<class>/<name>, from the file's
+    permission bits (private/executable/read-only/writable; see
+    permission_folder_for_mode).
     --flatten mode: <folder>/<name> — every file goes to the top level.
     --by-extension adds one level inside the destination folder:
     <folder>/<category>/<ext>/<name> (or <folder>/YYYY/MM/<ext>/<name>
@@ -1009,6 +1147,17 @@ def plan_moves(
                 )
                 continue
             dest_dir = folder / owner
+        elif by_permission:
+            try:
+                perm_class = permission_folder(src)
+            except OSError as exc:
+                print(
+                    f"  warning: skipping {src.name} — "
+                    f"could not read file permissions: {exc}",
+                    file=sys.stderr,
+                )
+                continue
+            dest_dir = folder / perm_class
         else:
             dest_dir = folder / category_for(src)
         if by_extension and not flatten:
@@ -1388,6 +1537,45 @@ def do_undo(log_path: Path) -> int:
     return 0
 
 
+def watch_loop(
+    folder: Path,
+    interval: float,
+    organize_once,
+    max_cycles: int | None = None,
+    sleep=time.sleep,
+) -> int:
+    """Poll ``organize_once`` every ``interval`` seconds (--watch).
+
+    Each cycle is a complete organize run with the chosen options,
+    so new files are filed as they appear and every cycle that
+    moves files writes the usual undo log (--undo afterwards
+    reverses the most recent such cycle). The watch cannot loop on
+    its own output: destination folders and the undo log are
+    skipped by collection exactly as in a normal re-run, so a
+    cycle with nothing new moves nothing. Ctrl-C (during the sleep
+    or a cycle) stops cleanly with exit 0. ``max_cycles`` bounds
+    the loop for tests; the CLI leaves it None (watch forever).
+    Returns the last cycle's exit code when bounded, else 0 — a
+    cycle that partially failed does not stop the watch; the
+    failed files are retried on the next poll.
+    """
+    print(f"Watching {folder} — organizing new files every "
+          f"{interval:g} second(s). Press Ctrl-C to stop.")
+    code = 0
+    cycles = 0
+    try:
+        while max_cycles is None or cycles < max_cycles:
+            code = organize_once()
+            cycles += 1
+            if max_cycles is not None and cycles >= max_cycles:
+                break
+            sleep(interval)
+    except KeyboardInterrupt:
+        print("\nWatch stopped.")
+        return 0
+    return code
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="organize.py",
@@ -1397,6 +1585,8 @@ def main(argv: list[str] | None = None) -> int:
             "or, with --by-type-date, by type then year/month; "
             "or, with --by-size, by file size into tiny/small/medium/large; "
             "or, with --by-owner, by file owner; "
+            "or, with --by-permission, by permission class "
+            "(private/executable/read-only/writable); "
             "or, with --flatten, pull files out of subfolders to the "
             "top level). With --report-only, print counts/sizes per "
             "destination folder and move nothing. "
@@ -1480,6 +1670,34 @@ def main(argv: list[str] | None = None) -> int:
              "with --by-extension (<owner>/<ext>/), --recursive, "
              "--copy and the filters; cannot be combined with "
              "--by-date, --by-type-date, --by-size or --flatten",
+    )
+    parser.add_argument(
+        "--by-permission",
+        action="store_true",
+        help="sort by permission bits into private/ (no group/other "
+             "permission, e.g. 0600), executable/ (any execute bit, "
+             "e.g. 0755), read-only/ (no write bit, e.g. 0444) or "
+             "writable/ (everything else, e.g. 0644) folders, checked "
+             "in that order; composes with --by-extension "
+             "(<class>/<ext>/), --recursive, --copy and the filters; "
+             "cannot be combined with --by-date, --by-type-date, "
+             "--by-size, --by-owner or --flatten",
+    )
+    parser.add_argument(
+        "--watch",
+        action="store_true",
+        help="keep organizing: poll the folder and file new files as "
+             "they appear, until Ctrl-C (clean exit 0); requires "
+             "--apply; cannot be combined with --undo, "
+             "--report-only or --copy",
+    )
+    parser.add_argument(
+        "--watch-interval",
+        type=float,
+        default=None,
+        metavar="SECONDS",
+        help="seconds between --watch polls (default: 2); must be a "
+             "positive number; only valid with --watch",
     )
     parser.add_argument(
         "--report-only",
@@ -1568,6 +1786,37 @@ def main(argv: list[str] | None = None) -> int:
               file=sys.stderr)
         return 2
 
+    if args.watch_interval is not None:
+        if not args.watch:
+            print("error: --watch-interval only makes sense with "
+                  "--watch", file=sys.stderr)
+            return 2
+        if not math.isfinite(args.watch_interval) or args.watch_interval <= 0:
+            print("error: --watch-interval must be a positive number "
+                  "of seconds", file=sys.stderr)
+            return 2
+    if args.watch:
+        if args.undo:
+            print("error: --watch and --undo cannot be combined "
+                  "(--undo reverses one logged run; stop the watch "
+                  "first, then --undo)", file=sys.stderr)
+            return 2
+        if args.report_only:
+            print("error: --watch and --report-only cannot be combined "
+                  "(--report-only prints one summary and moves "
+                  "nothing)", file=sys.stderr)
+            return 2
+        if args.copy:
+            print("error: --watch and --copy cannot be combined "
+                  "(--copy originals never leave, so every poll "
+                  "would re-check the same files)", file=sys.stderr)
+            return 2
+        if not args.apply:
+            print("error: --watch requires --apply (without it, "
+                  "watching would just re-print the same dry-run "
+                  "plan forever)", file=sys.stderr)
+            return 2
+
     if args.undo:
         if args.apply:
             print("error: --undo and --apply cannot be combined", file=sys.stderr)
@@ -1619,6 +1868,22 @@ def main(argv: list[str] | None = None) -> int:
               "(--flatten pulls files to the top level, leaving no "
               "owner folder to sort into)", file=sys.stderr)
         return 2
+    for flag, chosen in (
+        ("--by-date", args.by_date),
+        ("--by-type-date", args.by_type_date),
+        ("--by-size", args.by_size),
+        ("--by-owner", args.by_owner),
+        ("--flatten", args.flatten),
+    ):
+        if args.by_permission and chosen:
+            print(f"error: --by-permission and {flag} cannot be "
+                  f"combined (both choose how files are sorted)"
+                  if flag != "--flatten" else
+                  "error: --by-permission and --flatten cannot be "
+                  "combined (--flatten pulls files to the top level, "
+                  "leaving no permission folder to sort into)",
+                  file=sys.stderr)
+            return 2
     if args.copy and args.flatten:
         # Flattening's point is emptying subfolders and removing them;
         # copying to the top level empties nothing, and removing the
@@ -1673,6 +1938,26 @@ def main(argv: list[str] | None = None) -> int:
             print(f"error: {exc}", file=sys.stderr)
             return 2
 
+    if args.watch:
+        interval = (
+            args.watch_interval if args.watch_interval is not None else 2.0)
+        return watch_loop(
+            folder, interval,
+            lambda: _organize_once(
+                args, folder, log_path, min_size, quiet_empty=True),
+        )
+    return _organize_once(args, folder, log_path, min_size)
+
+
+def _organize_once(
+    args: argparse.Namespace, folder: Path, log_path: Path,
+    min_size: int | None, quiet_empty: bool = False,
+) -> int:
+    """One organize run with already-validated options (see main).
+
+    ``quiet_empty`` (--watch polls) suppresses the "Nothing to
+    organize" line so an idle watch does not spam it every poll.
+    """
     only_extensions = allowed_extensions(args.only_images, args.only_docs)
     files = collect_files(
         folder,
@@ -1687,15 +1972,17 @@ def main(argv: list[str] | None = None) -> int:
         min_size=min_size,
         max_depth=args.max_depth,
         by_owner=args.by_owner,
+        by_permission=args.by_permission,
     )
     if not files:
         if args.report_only:
             print_report_only(folder, [])
             return 0
-        if args.flatten:
-            print(f"Nothing to flatten in {folder}")
-        else:
-            print(f"Nothing to organize in {folder}")
+        if not quiet_empty:
+            if args.flatten:
+                print(f"Nothing to flatten in {folder}")
+            else:
+                print(f"Nothing to organize in {folder}")
         return 0
 
     if args.max_depth is not None:
@@ -1727,6 +2014,12 @@ def main(argv: list[str] | None = None) -> int:
         print("Sort by owner: one folder per file owner "
               "(username, else numeric uid).")
 
+    if args.by_permission:
+        print("Sort by permission: private/ (no group/other "
+              "permission), executable/ (any execute bit), "
+              "read-only/ (no write bit), writable/ (everything "
+              "else), checked in that order.")
+
     if args.rename_pattern is not None:
         print(f"Rename pattern: {args.rename_pattern} "
               "({name}=stem, {ext}=suffix, {date}=mtime YYYY-MM-DD, "
@@ -1752,6 +2045,7 @@ def main(argv: list[str] | None = None) -> int:
             by_size=args.by_size,
             by_type_date=args.by_type_date,
             by_owner=args.by_owner,
+            by_permission=args.by_permission,
             rename_pattern=args.rename_pattern,
             copy=args.copy,
         )

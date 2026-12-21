@@ -42,7 +42,11 @@ OverflowError instead of a clean exit 2), --by-owner and
 (v1.14.0 fix: a file literally called "other" is destined for
 other/other, but mkdir("other") failed while the file itself sat
 there, so it and everything headed for other/ failed every run;
-blocker chains like "images" + "other" had the same shape).
+blocker chains like "images" + "other" had the same shape),
+--by-permission and --watch (v1.15.0), and the --exclude path-glob
+bug (v1.15.0 fix: "sub/*.jpg" also excluded sub/deep/b.jpg because
+fnmatch's "*" crosses "/"; relative-path patterns are now matched
+segment-wise, with "**" for any depth).
 """
 
 from __future__ import annotations
@@ -1887,8 +1891,8 @@ class OrganizeTestCase(unittest.TestCase):
         self.make_file("sub/mid.jpg")
         self.make_file("sub/deeper/deep.jpg")
 
-    def test_version_is_1_14_0(self) -> None:
-        self.assertEqual(organize.__version__, "1.14.0")
+    def test_version_is_1_15_0(self) -> None:
+        self.assertEqual(organize.__version__, "1.15.0")
 
     def test_max_depth_1_is_top_level_only(self) -> None:
         self.build_tree()
@@ -2245,6 +2249,219 @@ class OrganizeTestCase(unittest.TestCase):
         self.assertNotIn("Traceback", err)
         self.assertEqual(self.tree(), {"other"})
         self.assertEqual((self.folder / "other").read_text(), "blocker")
+
+    # -- --by-permission (v1.15.0) --------------------------------------
+    # private (no group/other bits) > executable (any x bit) >
+    # read-only (no write bit) > writable (the rest), in that order.
+
+    def make_file_mode(self, rel: str, mode: int) -> Path:
+        path = self.make_file(rel)
+        os.chmod(path, mode)
+        return path
+
+    def test_permission_folder_for_mode_classes_and_precedence(self) -> None:
+        cases = {
+            0o600: "private", 0o700: "private",  # 0700: private beats x
+            0o400: "private", 0o000: "private", 0o100: "private",
+            0o755: "executable", 0o775: "executable",
+            0o711: "executable", 0o111: "executable",
+            0o444: "read-only", 0o440: "read-only", 0o404: "read-only",
+            0o644: "writable", 0o664: "writable", 0o666: "writable",
+            0o622: "writable", 0o222: "writable",
+        }
+        for mode, expected in cases.items():
+            self.assertEqual(
+                organize.permission_folder_for_mode(mode), expected,
+                oct(mode))
+        # setuid bit does not change the class
+        self.assertEqual(
+            organize.permission_folder_for_mode(0o4755), "executable")
+
+    def test_by_permission_sorts_into_class_folders(self) -> None:
+        self.make_file_mode("secret.txt", 0o600)
+        self.make_file_mode("run.sh", 0o755)
+        self.make_file_mode("locked.pdf", 0o444)
+        self.make_file_mode("notes.txt", 0o644)
+        code, out, _ = self.run_main(
+            self.folder, "--apply", "--by-permission")
+        self.assertEqual(code, 0, out)
+        self.assertIn("Sort by permission", out)
+        self.assertEqual(self.tree(), {
+            "private/secret.txt", "executable/run.sh",
+            "read-only/locked.pdf", "writable/notes.txt",
+            ".organize-undo.json"})
+
+    def test_by_permission_dry_run_and_undo(self) -> None:
+        self.make_file_mode("secret.txt", 0o600)
+        code, out, _ = self.run_main(self.folder, "--by-permission")
+        self.assertEqual(code, 0, out)
+        self.assertIn("private/secret.txt", out)
+        self.assertEqual(self.tree(), {"secret.txt"})
+        code, _, _ = self.run_main(
+            self.folder, "--apply", "--by-permission")
+        self.assertEqual(code, 0)
+        code, out, _ = self.run_main(self.folder, "--undo")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.tree(), {"secret.txt"})
+
+    def test_by_permission_composes_with_by_extension_and_report(self) -> None:
+        self.make_file_mode("run.sh", 0o755)
+        self.make_file_mode("tool.py", 0o755)
+        code, out, _ = self.run_main(
+            self.folder, "--report-only", "--by-permission")
+        self.assertEqual(code, 0, out)
+        self.assertIn("executable: 2 file(s)", out)
+        code, out, _ = self.run_main(
+            self.folder, "--apply", "--by-permission", "--by-extension")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.tree(), {
+            "executable/sh/run.sh", "executable/py/tool.py",
+            ".organize-undo.json"})
+
+    def test_by_permission_rerun_noop_and_wrong_class_refiled(self) -> None:
+        self.make_file_mode("notes.txt", 0o644)
+        code, _, _ = self.run_main(
+            self.folder, "--apply", "--by-permission")
+        self.assertEqual(code, 0)
+        code, out, _ = self.run_main(
+            self.folder, "--apply", "--by-permission", "--recursive")
+        self.assertEqual(code, 0, out)
+        self.assertIn("Nothing to organize", out)
+        # Mode changed after filing: recursive run re-files it.
+        os.chmod(self.folder / "writable/notes.txt", 0o600)
+        code, out, _ = self.run_main(
+            self.folder, "--apply", "--by-permission", "--recursive")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.tree(), {
+            "private/notes.txt", ".organize-undo.json"})
+
+    def test_by_permission_conflicts_exit_2(self) -> None:
+        self.make_file("photo.jpg")
+        for flag in ("--by-date", "--by-type-date", "--by-size",
+                     "--by-owner", "--flatten"):
+            code, _, err = self.run_main(
+                self.folder, "--apply", "--by-permission", flag)
+            self.assertEqual(code, 2, flag)
+            self.assertIn("--by-permission", err)
+        self.assertEqual(self.tree(), {"photo.jpg"})
+
+    # -- --watch (v1.15.0) ----------------------------------------------
+    # Polling loop; tests bound it with max_cycles / fake sleep.
+
+    def test_watch_requires_apply_and_rejects_bad_combos(self) -> None:
+        self.make_file("photo.jpg")
+        for extra in ((), ("--apply", "--undo"),
+                      ("--apply", "--report-only"),
+                      ("--apply", "--copy")):
+            code, _, err = self.run_main(
+                self.folder, "--watch", *extra)
+            self.assertEqual(code, 2, extra)
+            self.assertIn("--watch", err)
+        self.assertEqual(self.tree(), {"photo.jpg"})
+
+    def test_watch_interval_validation(self) -> None:
+        self.make_file("photo.jpg")
+        for argv in (("--watch-interval", "5"),
+                     ("--apply", "--watch", "--watch-interval", "0"),
+                     ("--apply", "--watch", "--watch-interval", "-1"),
+                     ("--apply", "--watch", "--watch-interval", "nan"),
+                     ("--apply", "--watch", "--watch-interval", "inf")):
+            code, _, err = self.run_main(self.folder, *argv)
+            self.assertEqual(code, 2, argv)
+            self.assertIn("--watch-interval", err)
+        self.assertEqual(self.tree(), {"photo.jpg"})
+
+    def test_watch_loop_organizes_new_files_without_looping(self) -> None:
+        self.make_file("first.jpg")
+        log = self.folder / "mylog.json"
+        created = []
+
+        def fake_sleep(_interval: float) -> None:
+            if not created:
+                created.append(True)
+                self.make_file("second.jpg")
+
+        stdout = io.StringIO()
+        with contextlib.redirect_stdout(stdout):
+            code = organize.watch_loop(
+                self.folder, 0.01,
+                lambda: organize.main(
+                    [str(self.folder), "--apply", "--recursive",
+                     "--log", str(log)]),
+                max_cycles=4, sleep=fake_sleep)
+        self.assertEqual(code, 0)
+        # Both files filed exactly once; the custom log inside the
+        # folder and the created images/ folder were never organized
+        # (no photo-1.jpg duplicates from re-polling own output).
+        self.assertEqual(self.tree(), {
+            "images/first.jpg", "images/second.jpg", "mylog.json"})
+
+    def test_watch_loop_ctrl_c_exits_cleanly(self) -> None:
+        def interrupting_sleep(_interval: float) -> None:
+            raise KeyboardInterrupt
+
+        stdout = io.StringIO()
+        with contextlib.redirect_stdout(stdout):
+            code = organize.watch_loop(
+                self.folder, 0.01, lambda: 0,
+                sleep=interrupting_sleep)
+        self.assertEqual(code, 0)
+        self.assertIn("Watch stopped", stdout.getvalue())
+
+    def test_watch_cli_dispatches_with_interval(self) -> None:
+        self.make_file("photo.jpg")
+        with mock.patch.object(
+                organize, "watch_loop", return_value=0) as watch:
+            code, _, _ = self.run_main(
+                self.folder, "--apply", "--watch",
+                "--watch-interval", "0.5")
+        self.assertEqual(code, 0)
+        self.assertEqual(watch.call_args.args[0], self.folder)
+        self.assertEqual(watch.call_args.args[1], 0.5)
+
+    def test_watch_with_by_permission(self) -> None:
+        self.make_file_mode("secret.txt", 0o600)
+        stdout = io.StringIO()
+        with contextlib.redirect_stdout(stdout):
+            code = organize.watch_loop(
+                self.folder, 0.01,
+                lambda: organize.main(
+                    [str(self.folder), "--apply", "--by-permission"]),
+                max_cycles=2, sleep=lambda _i: None)
+        self.assertEqual(code, 0)
+        self.assertEqual(self.tree(), {
+            "private/secret.txt", ".organize-undo.json"})
+
+    # -- --exclude path-glob bug (v1.15.0 fix) --------------------------
+    # "sub/*.jpg" used to exclude sub/deep/b.jpg too: fnmatch's "*"
+    # crosses "/". Relative-path patterns now match segment-wise.
+
+    def test_exclude_path_pattern_does_not_cross_directories(self) -> None:
+        self.make_file("sub/a.jpg")
+        self.make_file("sub/deep/b.jpg")
+        code, out, _ = self.run_main(
+            self.folder, "--apply", "--recursive",
+            "--exclude", "sub/*.jpg")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.tree(), {
+            "sub/a.jpg", "images/b.jpg", ".organize-undo.json"})
+
+    def test_exclude_double_star_matches_any_depth(self) -> None:
+        self.make_file("sub/a.jpg")
+        self.make_file("sub/deep/b.jpg")
+        self.make_file("top.jpg")
+        code, out, _ = self.run_main(
+            self.folder, "--apply", "--recursive",
+            "--exclude", "sub/**/*.jpg")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.tree(), {
+            "sub/a.jpg", "sub/deep/b.jpg", "images/top.jpg",
+            ".organize-undo.json"})
+        self.assertFalse(organize.matches_exclude(
+            self.folder / "sub/deep/b.jpg", self.folder, ["sub/*.jpg"]))
+        self.assertTrue(organize.matches_exclude(
+            self.folder / "sub/deep/b.jpg", self.folder,
+            ["sub/**/*.jpg"]))
 
 
 if __name__ == "__main__":
