@@ -55,6 +55,8 @@ Usage:
     # only the top level and its immediate subfolders (see --max-depth)
     python organize.py <folder> --apply --by-owner  # folder per file owner
     python organize.py <folder> --apply --by-permission  # private/executable/read-only/writable
+    python organize.py <folder> --apply --by-mime       # image/jpeg, text/plain, ...
+    python organize.py <folder> --apply --dedupe-names  # skip byte-identical name duplicates
     python organize.py <folder> --apply --watch     # keep organizing new files (Ctrl-C stops)
     python organize.py <folder> --report-only       # counts/sizes, move nothing
 
@@ -253,6 +255,50 @@ report 0444, everything else 0666), so files land in read-only/
 or writable/ there — the classification still works, it just has
 less to distinguish.
 
+--by-mime sorts by MIME type instead of by type category: each file
+goes to <folder>/<type>/<subtype>/ (image/jpeg/photo.jpg,
+text/plain/notes.txt, application/pdf/report.pdf). The MIME type is
+looked up from the file extension — a curated map for the extensions
+this tool categorizes (so .ts is text/typescript here, not a video
+stream, and .key is a Keynote file, not a PGP key), then the standard
+library's mimetypes table for anything else. File contents are NOT
+inspected: a text file renamed to .jpg is filed as image/jpeg, exactly
+as category mode trusts the extension. An extension with no known
+MIME type (or no extension at all) goes to unknown/unknown/. It
+composes with --by-extension (one more level inside:
+image/jpeg/jpg/), --recursive, --copy, --exclude, the --only-*
+filters, --min-size, --rename-pattern, --max-depth, --report-only,
+--watch and dry-run, and every --apply run writes the same undo log,
+so --undo reverses it exactly like any other mode. It cannot be
+combined with --by-date, --by-type-date, --by-size, --by-owner,
+--by-permission (each already chooses the whole sort) or --flatten:
+those combinations exit 2 before anything moves. Re-runs are no-ops
+for files already in their own <type>/<subtype>/ folder; a file in a
+different MIME folder is still collected in --recursive mode and
+re-filed.
+
+--dedupe-names changes name-collision handling: when the destination
+name a file would land under already holds a byte-identical file —
+the intended name itself, a numeric-suffix variant of it
+(photo-1.jpg, photo-2.jpg, ...) already in the destination folder,
+or an identical file earlier in the same run claiming that name —
+the incoming file is skipped with a note instead of creating another
+suffixed duplicate (photo-2.jpg) of content that is already filed.
+The skipped source is left exactly where it is (this tool never
+deletes files; removing the duplicate is up to you) and is not
+recorded in the undo log. A same-named file with DIFFERENT content
+still gets the usual numeric suffix and rename report. It composes
+with every sort mode (including --by-mime), --flatten (a skipped
+duplicate keeps its subfolder, since the file is still in it),
+--rename-pattern (the renamed name is what is deduped),
+--copy (where it extends the identical-copy skip to suffixed
+variants), --report-only (skipped duplicates are not counted),
+--watch (a skipped duplicate stays put, so it is re-checked and
+re-reported on every poll, like a move that keeps failing) and
+dry-run (the plan shows the skip note). With --undo it is ignored,
+like the filters, because undo reverses whatever the log records
+and a skipped duplicate was never logged.
+
 --watch keeps organizing: it runs the chosen organize repeatedly,
 polling every --watch-interval seconds (default 2), so files that
 appear in the folder are filed as they arrive. Ctrl-C stops it
@@ -279,8 +325,8 @@ only when complete. A file whose move keeps failing is retried
 files, and how many bytes in total, would land in each destination
 folder under the chosen sort mode and filters (per category by
 default, per YYYY/MM with --by-date, per owner with --by-owner,
-per permission class with --by-permission, per bucket with
---by-size, finer with --by-extension, the top level with
+per permission class with --by-permission, per MIME type with
+--by-mime, per bucket with --by-size, finer with --by-extension, the top level with
 --flatten). It moves and copies nothing and writes no undo log, so
 combining it with --apply, --copy or --undo is refused (exit 2) —
 those flags would promise an action the report deliberately does not
@@ -301,6 +347,7 @@ import hashlib
 import heapq
 import json
 import math
+import mimetypes
 import os
 import re
 import shutil
@@ -316,7 +363,7 @@ try:
 except ImportError:  # e.g. Windows — owner falls back to the uid
     pwd = None  # type: ignore[assignment]
 
-__version__ = "1.15.0"
+__version__ = "1.16.0"
 
 # Extension -> category. Extensions are matched case-insensitively.
 CATEGORIES: dict[str, set[str]] = {
@@ -362,6 +409,115 @@ def category_for(path: Path) -> str:
         if ext in extensions:
             return category
     return FALLBACK_CATEGORY
+
+
+# Curated extension -> MIME type map for --by-mime. It covers the
+# extensions CATEGORIES knows (plus a few neighbours) so the result
+# does not depend on the host's mime.types files, and so extensions
+# whose system MIME type means something else in this tool's world
+# land sensibly: .ts is TypeScript code here (category "code"), not
+# an MPEG transport stream; .rs is Rust, not an RLS services XML;
+# .key is a Keynote presentation (category "docs"), not a PGP key.
+# Anything not listed falls back to mimetypes.guess_type, and an
+# extension neither knows goes to unknown/unknown.
+MIME_TYPES: dict[str, str] = {
+    # images
+    ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png",
+    ".gif": "image/gif", ".bmp": "image/bmp", ".webp": "image/webp",
+    ".svg": "image/svg+xml", ".tif": "image/tiff", ".tiff": "image/tiff",
+    ".heic": "image/heic", ".ico": "image/x-icon", ".raw": "image/x-raw",
+    ".avif": "image/avif",
+    # docs
+    ".pdf": "application/pdf", ".doc": "application/msword",
+    ".docx": "application/vnd.openxmlformats-officedocument"
+             ".wordprocessingml.document",
+    ".txt": "text/plain", ".md": "text/markdown",
+    ".rtf": "application/rtf",
+    ".odt": "application/vnd.oasis.opendocument.text",
+    ".xls": "application/vnd.ms-excel",
+    ".xlsx": "application/vnd.openxmlformats-officedocument"
+             ".spreadsheetml.sheet",
+    ".csv": "text/csv", ".ppt": "application/vnd.ms-powerpoint",
+    ".pptx": "application/vnd.openxmlformats-officedocument"
+             ".presentationml.presentation",
+    ".odp": "application/vnd.oasis.opendocument.presentation",
+    ".ods": "application/vnd.oasis.opendocument.spreadsheet",
+    ".epub": "application/epub+zip",
+    ".pages": "application/vnd.apple.pages",
+    ".numbers": "application/vnd.apple.numbers",
+    ".key": "application/vnd.apple.keynote",
+    # audio
+    ".mp3": "audio/mpeg", ".wav": "audio/wav", ".flac": "audio/flac",
+    ".aac": "audio/aac", ".ogg": "audio/ogg", ".m4a": "audio/mp4",
+    ".wma": "audio/x-ms-wma", ".aiff": "audio/aiff",
+    ".opus": "audio/opus",
+    # video
+    ".mp4": "video/mp4", ".mkv": "video/x-matroska",
+    ".mov": "video/quicktime", ".avi": "video/x-msvideo",
+    ".wmv": "video/x-ms-wmv", ".flv": "video/x-flv",
+    ".webm": "video/webm", ".m4v": "video/x-m4v",
+    ".mpg": "video/mpeg", ".mpeg": "video/mpeg", ".3gp": "video/3gpp",
+    # archives
+    ".zip": "application/zip", ".tar": "application/x-tar",
+    ".gz": "application/gzip", ".bz2": "application/x-bzip2",
+    ".xz": "application/x-xz", ".7z": "application/x-7z-compressed",
+    ".rar": "application/vnd.rar", ".tgz": "application/gzip",
+    ".tbz2": "application/x-bzip2",
+    # code
+    ".py": "text/x-python", ".js": "text/javascript",
+    ".ts": "text/typescript", ".html": "text/html", ".css": "text/css",
+    ".json": "application/json", ".xml": "application/xml",
+    ".yaml": "application/yaml", ".yml": "application/yaml",
+    ".sh": "application/x-sh", ".c": "text/x-c", ".cpp": "text/x-c++",
+    ".h": "text/x-c", ".java": "text/x-java-source", ".go": "text/x-go",
+    ".rs": "text/rust", ".rb": "text/x-ruby",
+    ".php": "application/x-httpd-php", ".sql": "application/sql",
+    ".ipynb": "application/x-ipynb+json", ".toml": "application/toml",
+    ".ini": "text/plain", ".cfg": "text/plain",
+}
+UNKNOWN_MIME_PARTS = ("unknown", "unknown")
+_MIME_PART_UNSAFE = re.compile(r"[^a-z0-9._+-]+")
+
+
+def _sanitize_mime_part(part: str) -> str:
+    """One MIME type/subtype as a plain folder name.
+
+    Lowercase, anything outside [a-z0-9._+-] becomes "-", and leading
+    dots/dashes are stripped, so the result is never ".", "..", a
+    hidden folder, or a nested path — whatever a host mime.types
+    file claims. An empty result becomes "unknown".
+    """
+    cleaned = _MIME_PART_UNSAFE.sub("-", part.lower()).strip(".-")
+    return cleaned or "unknown"
+
+
+def mime_type_for(path: Path) -> str:
+    """Return the MIME type for a file, from its extension.
+
+    The curated MIME_TYPES map wins; anything else goes through
+    mimetypes.guess_type; an extension neither knows (or no
+    extension) is "unknown/unknown". Contents are never inspected.
+    A guess with an encoding but no type (e.g. a bare .gz on some
+    systems) is not a type, so it falls through to unknown unless
+    the curated map covers it.
+    """
+    ext = path.suffix.lower()
+    known = MIME_TYPES.get(ext)
+    if known is not None:
+        return known
+    guessed, _encoding = mimetypes.guess_type(path.name)
+    if guessed and "/" in guessed:
+        main, _, sub = guessed.partition("/")
+        return f"{_sanitize_mime_part(main)}/{_sanitize_mime_part(sub)}"
+    return "/".join(UNKNOWN_MIME_PARTS)
+
+
+def mime_folder_parts(path: Path) -> tuple[str, str]:
+    """The (type, subtype) folder names for --by-mime, e.g.
+    ("image", "jpeg") for photo.jpg, ("unknown", "unknown") for a
+    file whose extension has no known MIME type."""
+    main, _, sub = mime_type_for(path).partition("/")
+    return main, sub
 
 
 # uid -> owner folder name, cached: a folder full of one owner's files
@@ -749,6 +905,7 @@ def collect_files(
     max_depth: int | None = None,
     by_owner: bool = False,
     by_permission: bool = False,
+    by_mime: bool = False,
 ) -> list[Path]:
     """Collect the files to organize (top level, or all levels if recursive).
 
@@ -879,7 +1036,15 @@ def collect_files(
         # In --flatten mode this check is skipped: the destination is
         # the top level, so no file can already be "in" it.
         if not flatten:
-            if by_permission:
+            if by_mime:
+                # Destination is <type>/<subtype>/<name> (plus an
+                # optional <ext> level with --by-extension). Only a
+                # file already under its OWN MIME type/subtype is
+                # sorted; a file in a different MIME folder is
+                # collected and re-filed.
+                if len(rel_parts) >= 3 and rel_parts[:2] == mime_folder_parts(entry):
+                    continue
+            elif by_permission:
                 # Destination is <class>/<name> (plus an optional
                 # <ext> level with --by-extension). Only a file
                 # already under its OWN permission class is sorted;
@@ -1040,12 +1205,74 @@ def files_identical(a: Path, b: Path) -> bool:
         return False
 
 
+def identical_destination(
+    src: Path, intended: Path, claimed_by: dict[Path, Path],
+    existing_siblings: list[Path],
+) -> Path | None:
+    """Destination already holding a byte-identical copy of ``src``.
+
+    For --dedupe-names: checks the intended destination name, its
+    numeric-suffix variants (photo-1.jpg, photo-2.jpg, ... — the
+    names the no-overwrite rule would have used), destinations
+    claimed earlier in this run under those names (compared against
+    the claiming source, which has not moved yet), and files with
+    those names already sitting in the destination folder
+    (``existing_siblings``, listed once per folder by the caller).
+    Returns the destination path holding the identical content, or
+    None. The source itself never counts as its own duplicate, and
+    anything unreadable or not a regular file counts as "not
+    identical" (see files_identical), so the normal move/suffix
+    path then surfaces any real error.
+    """
+    pattern = re.compile(
+        re.escape(intended.stem) + r"(?:-\d+)?" + re.escape(intended.suffix)
+        + r"\Z"
+    )
+
+    def suffix_number(path: Path) -> int:
+        match = re.search(r"-(\d+)" + re.escape(intended.suffix) + r"\Z",
+                          path.name)
+        return int(match.group(1)) if match else 0
+
+    candidates: list[tuple[Path, Path]] = []  # (destination, compare-against)
+    for dest, claimer in claimed_by.items():
+        if dest.parent == intended.parent and pattern.match(dest.name):
+            candidates.append((dest, claimer))
+    for sibling in existing_siblings:
+        if pattern.match(sibling.name):
+            candidates.append((sibling, sibling))
+    # Intended name first, then -1, -2, ...; a claimed destination
+    # and an on-disk file cannot share a name the run claimed, but
+    # dedupe by destination anyway so nothing is hashed twice.
+    seen: set[Path] = set()
+    ordered: list[tuple[Path, Path]] = []
+    for dest, compare in sorted(
+            candidates, key=lambda item: (suffix_number(item[0]), item[0].name)):
+        if dest not in seen:
+            seen.add(dest)
+            ordered.append((dest, compare))
+    try:
+        src_resolved = src.resolve()
+    except OSError:
+        src_resolved = src
+    for dest, compare in ordered:
+        try:
+            if compare.resolve() == src_resolved:
+                continue
+        except OSError:
+            pass
+        if files_identical(src, compare):
+            return dest
+    return None
+
+
 def plan_moves(
     folder: Path, files: list[Path], by_date: bool = False, flatten: bool = False,
     by_extension: bool = False, by_size: bool = False,
     by_type_date: bool = False, by_owner: bool = False,
-    by_permission: bool = False,
+    by_permission: bool = False, by_mime: bool = False,
     rename_pattern: str | None = None, copy: bool = False,
+    dedupe_names: bool = False,
 ) -> tuple[list[tuple[Path, Path]], list[tuple[Path, Path]]]:
     """Map each source file to its destination, applying the no-overwrite rule.
 
@@ -1067,6 +1294,15 @@ def plan_moves(
     --by-permission mode: <folder>/<class>/<name>, from the file's
     permission bits (private/executable/read-only/writable; see
     permission_folder_for_mode).
+    --by-mime mode: <folder>/<type>/<subtype>/<name>, from the MIME
+    type looked up by extension (image/jpeg/, text/plain/, ...;
+    unknown/unknown/ when the extension has no known type; see
+    mime_type_for). Contents are not inspected.
+    With ``dedupe_names=True`` a file whose destination name (or a
+    numeric-suffix variant of it) already holds byte-identical
+    content is skipped with a note instead of creating another
+    suffixed duplicate; the source is left where it is and is not
+    in the returned moves (see identical_destination).
     --flatten mode: <folder>/<name> — every file goes to the top level.
     --by-extension adds one level inside the destination folder:
     <folder>/<category>/<ext>/<name> (or <folder>/YYYY/MM/<ext>/<name>
@@ -1096,6 +1332,10 @@ def plan_moves(
     claimed_by: dict[Path, Path] = {}
     # Per-destination-folder counters for the {counter} placeholder.
     counters: dict[Path, int] = {}
+    # Destination-folder listings for --dedupe-names, taken once per
+    # folder (the pre-run state; this run's own claims are checked
+    # separately via claimed_by).
+    sibling_cache: dict[Path, list[Path]] = {}
     pattern_fields = (
         rename_pattern_fields(rename_pattern) if rename_pattern is not None else []
     )
@@ -1158,6 +1398,9 @@ def plan_moves(
                 )
                 continue
             dest_dir = folder / perm_class
+        elif by_mime:
+            mime_main, mime_sub = mime_folder_parts(src)
+            dest_dir = folder / mime_main / mime_sub
         else:
             dest_dir = folder / category_for(src)
         if by_extension and not flatten:
@@ -1183,6 +1426,20 @@ def plan_moves(
                 rename_pattern, src, counters[dest_dir], date_str
             )
         intended = dest_dir / new_name
+        if dedupe_names:
+            if dest_dir not in sibling_cache:
+                try:
+                    sibling_cache[dest_dir] = list(dest_dir.iterdir())
+                except OSError:
+                    sibling_cache[dest_dir] = []
+            duplicate = identical_destination(
+                src, intended, claimed_by, sibling_cache[dest_dir])
+            if duplicate is not None:
+                print(f"  note: skipping {src.relative_to(folder)} — "
+                      f"an identical duplicate already exists at "
+                      f"{duplicate.relative_to(folder)} "
+                      f"(--dedupe-names); source left where it is")
+                continue
         if copy and (
             files_identical(src, intended)
             or (intended in claimed_by and files_identical(src, claimed_by[intended]))
@@ -1420,7 +1677,7 @@ def do_undo(log_path: Path) -> int:
             removed_copies += 1
             restored += 1
             continue
-        if not current.exists():
+        if not os.path.lexists(current):
             print(
                 f"  warning: skipping {original.name} — "
                 f"no longer at {current} (moved or deleted since)",
@@ -1432,6 +1689,23 @@ def do_undo(log_path: Path) -> int:
             # the file is back. (It used to be dropped here, so a
             # missing file silently vanished from the log while the
             # other two failure cases kept their entries.)
+            remaining.append(entry)
+            continue
+        if current.is_symlink() or not current.is_file():
+            # Only regular files are ever moved by an --apply run, so
+            # a directory or symlink now sitting at the destination
+            # is not the moved file — it replaced it afterwards.
+            # Restoring it would move that directory/symlink (and
+            # everything in it) to the original location and report
+            # success, deleting the log. Skip and keep the entry,
+            # like the --copy undo guard above.
+            print(
+                f"  warning: skipping {original.name} — "
+                f"{current} is no longer a regular file "
+                f"(replaced since the organize run); not restoring it",
+                file=sys.stderr,
+            )
+            skipped += 1
             remaining.append(entry)
             continue
         if os.path.lexists(original):
@@ -1587,6 +1861,8 @@ def main(argv: list[str] | None = None) -> int:
             "or, with --by-owner, by file owner; "
             "or, with --by-permission, by permission class "
             "(private/executable/read-only/writable); "
+            "or, with --by-mime, by MIME type "
+            "(image/jpeg, text/plain, ...); "
             "or, with --flatten, pull files out of subfolders to the "
             "top level). With --report-only, print counts/sizes per "
             "destination folder and move nothing. "
@@ -1669,7 +1945,7 @@ def main(argv: list[str] | None = None) -> int:
              "for the file's uid, else the numeric uid); composes "
              "with --by-extension (<owner>/<ext>/), --recursive, "
              "--copy and the filters; cannot be combined with "
-             "--by-date, --by-type-date, --by-size or --flatten",
+             "--by-date, --by-type-date, --by-size, --by-mime or --flatten",
     )
     parser.add_argument(
         "--by-permission",
@@ -1681,7 +1957,33 @@ def main(argv: list[str] | None = None) -> int:
              "in that order; composes with --by-extension "
              "(<class>/<ext>/), --recursive, --copy and the filters; "
              "cannot be combined with --by-date, --by-type-date, "
-             "--by-size, --by-owner or --flatten",
+             "--by-size, --by-owner, --by-mime or --flatten",
+    )
+    parser.add_argument(
+        "--by-mime",
+        action="store_true",
+        help="sort by MIME type into <type>/<subtype>/ folders "
+             "(image/jpeg/, text/plain/, application/pdf/; "
+             "unknown/unknown/ for an extension with no known type), "
+             "looked up from the extension — contents are not "
+             "inspected; composes with --by-extension "
+             "(<type>/<subtype>/<ext>/), --recursive, --copy and "
+             "the filters; cannot be combined with --by-date, "
+             "--by-type-date, --by-size, --by-owner, "
+             "--by-permission or --flatten",
+    )
+    parser.add_argument(
+        "--dedupe-names",
+        action="store_true",
+        help="when a destination name (or a numeric-suffix variant "
+             "of it, photo-1.jpg) already holds a byte-identical "
+             "file, skip the incoming file with a note instead of "
+             "creating another suffixed duplicate; the skipped "
+             "source is left where it is and not logged; "
+             "different content still gets the numeric suffix; "
+             "composes with every sort mode, --flatten, "
+             "--rename-pattern, --copy and --report-only; "
+             "ignored with --undo",
     )
     parser.add_argument(
         "--watch",
@@ -1836,6 +2138,10 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         # --max-depth is ignored with --undo, like the filters below
         # (an invalid value above is still a usage error).
+        # --dedupe-names is ignored with --undo too: a skipped
+        # duplicate was never logged, so there is nothing to undo
+        # for it. Sort-mode flags (--by-mime included) are likewise
+        # ignored — the log records the real paths.
         # --only-images / --only-docs are ignored with --undo: undo
         # reverses whatever the log records, and a filtered run's log
         # only ever held the filtered moves.
@@ -1884,6 +2190,23 @@ def main(argv: list[str] | None = None) -> int:
                   "leaving no permission folder to sort into)",
                   file=sys.stderr)
             return 2
+    for flag, chosen in (
+        ("--by-date", args.by_date),
+        ("--by-type-date", args.by_type_date),
+        ("--by-size", args.by_size),
+        ("--by-owner", args.by_owner),
+        ("--by-permission", args.by_permission),
+        ("--flatten", args.flatten),
+    ):
+        if args.by_mime and chosen:
+            print(f"error: --by-mime and {flag} cannot be "
+                  f"combined (both choose how files are sorted)"
+                  if flag != "--flatten" else
+                  "error: --by-mime and --flatten cannot be "
+                  "combined (--flatten pulls files to the top level, "
+                  "leaving no MIME folder to sort into)",
+                  file=sys.stderr)
+            return 2
     if args.copy and args.flatten:
         # Flattening's point is emptying subfolders and removing them;
         # copying to the top level empties nothing, and removing the
@@ -1924,6 +2247,16 @@ def main(argv: list[str] | None = None) -> int:
               "(--flatten pulls files to the top level, leaving no "
               "folder to subdivide by extension)", file=sys.stderr)
         return 2
+    if args.by_mime:
+        print("Sort by MIME type: <type>/<subtype>/ folders "
+              "(image/jpeg/, text/plain/, ...; unknown/unknown/ "
+              "when the extension has no known type).")
+
+    if args.dedupe_names:
+        print("Dedupe names: a file whose destination name already "
+              "holds byte-identical content is skipped instead of "
+              "creating a suffixed duplicate.")
+
     if args.rename_pattern is not None:
         try:
             validate_rename_pattern(args.rename_pattern)
@@ -1973,6 +2306,7 @@ def _organize_once(
         max_depth=args.max_depth,
         by_owner=args.by_owner,
         by_permission=args.by_permission,
+        by_mime=args.by_mime,
     )
     if not files:
         if args.report_only:
@@ -2046,8 +2380,10 @@ def _organize_once(
             by_type_date=args.by_type_date,
             by_owner=args.by_owner,
             by_permission=args.by_permission,
+            by_mime=args.by_mime,
             rename_pattern=args.rename_pattern,
             copy=args.copy,
+            dedupe_names=args.dedupe_names,
         )
     except ValueError as exc:
         # --rename-pattern produced an empty file name for some file.

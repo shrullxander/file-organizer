@@ -46,7 +46,10 @@ blocker chains like "images" + "other" had the same shape),
 --by-permission and --watch (v1.15.0), and the --exclude path-glob
 bug (v1.15.0 fix: "sub/*.jpg" also excluded sub/deep/b.jpg because
 fnmatch's "*" crosses "/"; relative-path patterns are now matched
-segment-wise, with "**" for any depth).
+segment-wise, with "**" for any depth), --by-mime and
+--dedupe-names (v1.16.0), and the undo-replaced-file bug (v1.16.0
+fix: --undo moved a directory/symlink that had replaced the moved
+file back to the original location and reported success).
 """
 
 from __future__ import annotations
@@ -1891,8 +1894,8 @@ class OrganizeTestCase(unittest.TestCase):
         self.make_file("sub/mid.jpg")
         self.make_file("sub/deeper/deep.jpg")
 
-    def test_version_is_1_15_0(self) -> None:
-        self.assertEqual(organize.__version__, "1.15.0")
+    def test_version_is_1_16_0(self) -> None:
+        self.assertEqual(organize.__version__, "1.16.0")
 
     def test_max_depth_1_is_top_level_only(self) -> None:
         self.build_tree()
@@ -2462,6 +2465,283 @@ class OrganizeTestCase(unittest.TestCase):
         self.assertTrue(organize.matches_exclude(
             self.folder / "sub/deep/b.jpg", self.folder,
             ["sub/**/*.jpg"]))
+
+    # -- --by-mime (v1.16.0) ---------------------------------------------
+    # <type>/<subtype>/ folders from the extension's MIME type
+    # (curated map first, then mimetypes; unknown/unknown fallback).
+
+    def test_by_mime_sorts_into_type_subtype_folders(self) -> None:
+        self.make_file("photo.jpg")
+        self.make_file("pic.png")
+        self.make_file("notes.txt")
+        self.make_file("report.pdf")
+        self.make_file("song.mp3")
+        self.make_file("weird.qqq")
+        self.make_file("README")
+        code, out, _ = self.run_main(self.folder, "--apply", "--by-mime")
+        self.assertEqual(code, 0, out)
+        self.assertIn("Sort by MIME type", out)
+        self.assertEqual(self.tree(), {
+            "image/jpeg/photo.jpg", "image/png/pic.png",
+            "text/plain/notes.txt", "application/pdf/report.pdf",
+            "audio/mpeg/song.mp3", "unknown/unknown/weird.qqq",
+            "unknown/unknown/README", ".organize-undo.json"})
+
+    def test_mime_type_for_curated_and_fallback(self) -> None:
+        cases = {
+            "a.JPG": "image/jpeg", "a.svg": "image/svg+xml",
+            # Curated: .ts is TypeScript code here, not a video
+            # stream; .key is Keynote, not a PGP key; .rs is Rust.
+            "a.ts": "text/typescript",
+            "a.key": "application/vnd.apple.keynote",
+            "a.rs": "text/rust",
+            "a.tar.gz": "application/gzip",
+            "a.qqq": "unknown/unknown", "README": "unknown/unknown",
+        }
+        for name, expected in cases.items():
+            self.assertEqual(
+                organize.mime_type_for(Path(name)), expected, name)
+        self.assertEqual(
+            organize.mime_folder_parts(Path("photo.jpg")),
+            ("image", "jpeg"))
+
+    def test_by_mime_dry_run_and_undo(self) -> None:
+        self.make_file("photo.jpg")
+        code, out, _ = self.run_main(self.folder, "--by-mime")
+        self.assertEqual(code, 0, out)
+        self.assertIn("image/jpeg/photo.jpg", out)
+        self.assertEqual(self.tree(), {"photo.jpg"})
+        code, _, _ = self.run_main(self.folder, "--apply", "--by-mime")
+        self.assertEqual(code, 0)
+        # Sort/dedupe flags are ignored with --undo: the log rules.
+        code, out, _ = self.run_main(
+            self.folder, "--undo", "--by-mime", "--dedupe-names")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.tree(), {"photo.jpg"})
+
+    def test_by_mime_rerun_noop_and_wrong_mime_refiled(self) -> None:
+        self.make_file("photo.jpg")
+        code, _, _ = self.run_main(self.folder, "--apply", "--by-mime")
+        self.assertEqual(code, 0)
+        code, out, _ = self.run_main(
+            self.folder, "--apply", "--by-mime", "--recursive")
+        self.assertEqual(code, 0, out)
+        self.assertIn("Nothing to organize", out)
+        # Filed under the wrong MIME folder by hand: re-filed.
+        self.make_file("text/plain/pic.png")
+        self.make_file("image/jpeg/nested/deep.jpg")
+        code, out, _ = self.run_main(
+            self.folder, "--apply", "--by-mime", "--recursive")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.tree(), {
+            "image/jpeg/photo.jpg", "image/png/pic.png",
+            "image/jpeg/nested/deep.jpg", ".organize-undo.json"})
+
+    def test_by_mime_composes_with_extension_copy_report(self) -> None:
+        self.make_file("photo.jpg", "xxxx")
+        self.make_file("notes.txt", "yy")
+        code, out, _ = self.run_main(
+            self.folder, "--report-only", "--by-mime")
+        self.assertEqual(code, 0, out)
+        self.assertIn("image/jpeg: 1 file(s), 4 B", out)
+        self.assertIn("text/plain: 1 file(s), 2 B", out)
+        code, out, _ = self.run_main(
+            self.folder, "--apply", "--by-mime", "--by-extension",
+            "--copy")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.tree(), {
+            "photo.jpg", "notes.txt",
+            "image/jpeg/jpg/photo.jpg", "text/plain/txt/notes.txt",
+            ".organize-undo.json"})
+
+    def test_by_mime_conflicts_exit_2(self) -> None:
+        self.make_file("photo.jpg")
+        for flag in ("--by-date", "--by-type-date", "--by-size",
+                     "--by-owner", "--by-permission", "--flatten"):
+            code, _, err = self.run_main(
+                self.folder, "--apply", "--by-mime", flag)
+            self.assertEqual(code, 2, flag)
+            self.assertIn("--by-mime", err)
+        self.assertEqual(self.tree(), {"photo.jpg"})
+
+    # -- --dedupe-names (v1.16.0) -----------------------------------------
+    # A destination name (or -N variant) already holding byte-identical
+    # content: skip the incoming file, leave the source, log nothing.
+    # Different content still gets the numeric suffix.
+
+    def test_dedupe_names_skips_identical_destination(self) -> None:
+        self.make_file("images/photo.jpg", "same")
+        self.make_file("photo.jpg", "same")
+        code, out, _ = self.run_main(
+            self.folder, "--apply", "--dedupe-names")
+        self.assertEqual(code, 0, out)
+        self.assertIn("identical duplicate already exists at "
+                      "images/photo.jpg", out)
+        self.assertIn("0 of 0 file(s) moved", out)
+        # Source left exactly where it was; no photo-1.jpg, no log.
+        self.assertEqual(self.tree(), {"images/photo.jpg", "photo.jpg"})
+
+    def test_dedupe_names_dry_run_shows_skip(self) -> None:
+        self.make_file("images/photo.jpg", "same")
+        self.make_file("photo.jpg", "same")
+        code, out, _ = self.run_main(self.folder, "--dedupe-names")
+        self.assertEqual(code, 0, out)
+        self.assertIn("identical duplicate", out)
+        self.assertIn("0 file(s) would be moved", out)
+        self.assertEqual(self.tree(), {"images/photo.jpg", "photo.jpg"})
+
+    def test_dedupe_names_checks_suffixed_variants(self) -> None:
+        # Intended name holds different content, but photo-1.jpg
+        # already holds the identical bytes: no photo-2.jpg pile-up.
+        self.make_file("images/photo.jpg", "different")
+        self.make_file("images/photo-1.jpg", "same")
+        self.make_file("photo.jpg", "same")
+        code, out, _ = self.run_main(
+            self.folder, "--apply", "--dedupe-names")
+        self.assertEqual(code, 0, out)
+        self.assertIn("images/photo-1.jpg", out)
+        self.assertEqual(self.tree(), {
+            "images/photo.jpg", "images/photo-1.jpg", "photo.jpg"})
+
+    def test_dedupe_names_different_content_still_suffixes(self) -> None:
+        self.make_file("images/photo.jpg", "different")
+        self.make_file("photo.jpg", "same-size!")
+        code, out, _ = self.run_main(
+            self.folder, "--apply", "--dedupe-names")
+        self.assertEqual(code, 0, out)
+        self.assertIn("Renamed to avoid overwriting (1):", out)
+        self.assertEqual(self.tree(), {
+            "images/photo.jpg", "images/photo-1.jpg",
+            ".organize-undo.json"})
+
+    def test_dedupe_names_same_run_duplicate(self) -> None:
+        self.make_file("a/photo.jpg", "same")
+        self.make_file("b/photo.jpg", "same")
+        self.make_file("c/photo.jpg", "different")
+        code, out, _ = self.run_main(
+            self.folder, "--apply", "--recursive", "--dedupe-names")
+        self.assertEqual(code, 0, out)
+        self.assertIn("skipping b/photo.jpg", out)
+        self.assertEqual(self.tree(), {
+            "images/photo.jpg", "b/photo.jpg", "images/photo-1.jpg",
+            ".organize-undo.json"})
+        log = json.loads(
+            (self.folder / ".organize-undo.json").read_text())
+        self.assertEqual(len(log["moves"]), 2)  # b/ not logged
+        # Undo restores the two moved files; the duplicate stayed.
+        code, _, _ = self.run_main(self.folder, "--undo")
+        self.assertEqual(code, 0)
+        self.assertEqual(self.tree(), {
+            "a/photo.jpg", "b/photo.jpg", "c/photo.jpg"})
+
+    def test_dedupe_names_with_flatten_keeps_subfolder(self) -> None:
+        self.make_file("photo.jpg", "same")
+        self.make_file("sub/photo.jpg", "same")
+        self.make_file("gone/report.pdf", "doc")
+        code, out, _ = self.run_main(
+            self.folder, "--apply", "--flatten", "--dedupe-names")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.tree(), {
+            "photo.jpg", "sub/photo.jpg", "report.pdf",
+            ".organize-undo.json"})
+        # sub/ still holds the skipped duplicate, so it is kept;
+        # gone/ was emptied and removed.
+        self.assertEqual(self.dirs(), {"sub"})
+
+    def test_dedupe_names_with_copy_and_by_mime(self) -> None:
+        # --copy alone would create image/jpeg/photo-2.jpg here
+        # (identical to photo-1.jpg); --dedupe-names skips it.
+        self.make_file("image/jpeg/photo.jpg", "different")
+        self.make_file("image/jpeg/photo-1.jpg", "same")
+        self.make_file("photo.jpg", "same")
+        code, out, _ = self.run_main(
+            self.folder, "--apply", "--copy", "--by-mime",
+            "--dedupe-names")
+        self.assertEqual(code, 0, out)
+        self.assertIn("identical duplicate", out)
+        self.assertEqual(self.tree(), {
+            "image/jpeg/photo.jpg", "image/jpeg/photo-1.jpg",
+            "photo.jpg"})
+
+    def test_dedupe_names_with_rename_pattern_and_report(self) -> None:
+        a = self.make_file("a.jpg", "same")
+        set_mtime(a, 2024, 3)
+        b = self.make_file("b.jpg", "same")
+        set_mtime(b, 2024, 3)
+        code, out, _ = self.run_main(
+            self.folder, "--report-only", "--dedupe-names",
+            "--rename-pattern", "{date}{ext}")
+        self.assertEqual(code, 0, out)
+        # Both rename to 2024-03-15.jpg with identical bytes: the
+        # report counts only the one that would actually land.
+        self.assertIn("images: 1 file(s)", out)
+        code, out, _ = self.run_main(
+            self.folder, "--apply", "--dedupe-names",
+            "--rename-pattern", "{date}{ext}")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.tree(), {
+            "images/2024-03-15.jpg", "b.jpg", ".organize-undo.json"})
+
+    def test_watch_with_by_mime_and_dedupe_names(self) -> None:
+        self.make_file("image/jpeg/photo.jpg", "same")
+        self.make_file("photo.jpg", "same")
+        self.make_file("notes.txt", "doc")
+        stdout = io.StringIO()
+        with contextlib.redirect_stdout(stdout):
+            code = organize.watch_loop(
+                self.folder, 0.01,
+                lambda: organize.main(
+                    [str(self.folder), "--apply", "--by-mime",
+                     "--dedupe-names"]),
+                max_cycles=2, sleep=lambda _i: None)
+        self.assertEqual(code, 0)
+        # notes.txt filed once; the duplicate stays put and is
+        # re-reported each poll, never suffixed into photo-1.jpg.
+        self.assertEqual(self.tree(), {
+            "image/jpeg/photo.jpg", "photo.jpg",
+            "text/plain/notes.txt", ".organize-undo.json"})
+        self.assertEqual(
+            stdout.getvalue().count("identical duplicate"), 2)
+
+    # -- undo replaced-file bug (v1.16.0 fix) ------------------------------
+    # Only regular files are ever moved, so a directory or symlink
+    # sitting at the destination afterwards replaced the moved file.
+    # --undo used to move that directory/symlink back to the original
+    # location, report success, and delete the log.
+
+    def test_undo_directory_replacing_moved_file_is_skipped(self) -> None:
+        self.make_file("photo.jpg", "img")
+        code, _, _ = self.run_main(self.folder, "--apply")
+        self.assertEqual(code, 0)
+        (self.folder / "images/photo.jpg").unlink()
+        self.make_file("images/photo.jpg/inside.txt", "not the photo")
+        code, out, err = self.run_main(self.folder, "--undo")
+        self.assertEqual(code, 1, out + err)
+        self.assertIn("no longer a regular file", err)
+        # Directory untouched, nothing restored over it, entry kept.
+        self.assertEqual(self.tree(), {
+            "images/photo.jpg/inside.txt", ".organize-undo.json"})
+        self.assertTrue((self.folder / ".organize-undo.json").exists())
+
+    def test_undo_symlink_replacing_moved_file_is_skipped(self) -> None:
+        self.make_file("photo.jpg", "img")
+        self.make_file("other.txt", "other")
+        code, _, _ = self.run_main(self.folder, "--apply")
+        self.assertEqual(code, 0)
+        (self.folder / "images/photo.jpg").unlink()
+        os.symlink("../docs/other.txt", self.folder / "images/photo.jpg")
+        code, out, err = self.run_main(self.folder, "--undo")
+        self.assertEqual(code, 1, out + err)
+        self.assertIn("no longer a regular file", err)
+        # Symlink and the doc (restored first, reverse order) intact;
+        # only the photo entry remains in the log for a retry.
+        self.assertTrue((self.folder / "images/photo.jpg").is_symlink())
+        self.assertEqual(
+            (self.folder / "other.txt").read_text(), "other")
+        entries = json.loads(
+            (self.folder / ".organize-undo.json").read_text())["moves"]
+        self.assertEqual(len(entries), 1)
+        self.assertTrue(entries[0]["from"].endswith("photo.jpg"))
 
 
 if __name__ == "__main__":

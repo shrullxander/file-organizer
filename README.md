@@ -8,7 +8,11 @@ first, then `YYYY/MM` inside it (`images/2024/03/photo.jpg`). With `--by-size` i
 into `tiny`/`small`/`medium`/`large` folders. With `--by-owner` it
 sorts into one folder per file owner, and with `--by-permission`
 into `private`/`executable`/`read-only`/`writable` folders by
-permission bits. With `--watch` it keeps polling and files new
+permission bits. With `--by-mime` it sorts into `<type>/<subtype>`
+folders (`image/jpeg/`, `text/plain/`, …) by MIME type. With
+`--dedupe-names`, a file whose destination name already holds
+byte-identical content is skipped instead of creating a suffixed
+duplicate. With `--watch` it keeps polling and files new
 files as they appear. With `--flatten` it does
 the opposite: it pulls every file out of subfolders back to the top
 level and removes the directories left empty. With `--report-only`
@@ -131,6 +135,12 @@ python organize.py /path/to/messy-folder --apply --by-owner
 # Sort by permission bits (private/executable/read-only/writable)
 python organize.py /path/to/messy-folder --apply --by-permission
 
+# Sort by MIME type (image/jpeg/, text/plain/, application/pdf/, ...)
+python organize.py /path/to/messy-folder --apply --by-mime
+
+# Skip byte-identical name duplicates instead of photo-1.jpg pile-ups
+python organize.py /path/to/messy-folder --apply --dedupe-names
+
 # Watch: keep organizing new files as they appear (Ctrl-C stops)
 python organize.py /path/to/messy-folder --apply --watch
 python organize.py /path/to/messy-folder --apply --watch --watch-interval 5
@@ -178,9 +188,10 @@ python organize.py /path/to/messy-folder --undo            # delete the copies
 
 How it composes with the other options:
 
-- **`--by-date` / `--by-size` / `--by-extension` / `--recursive` /
-  `--exclude` / `--only-images` / `--only-docs` / `--min-size` /
-  `--rename-pattern` / dry-run**: all compose — they decide *which*
+- **`--by-date` / `--by-size` / `--by-mime` / `--by-extension` /
+  `--recursive` / `--exclude` / `--only-images` / `--only-docs` /
+  `--min-size` / `--rename-pattern` / `--dedupe-names` / dry-run**:
+  all compose — they decide *which*
   files and *where to*, `--copy` only changes move into copy.
 - **Collisions**: a destination name that already exists still gets
   the numeric suffix (`photo.jpg` → `photo-1.jpg`) and is reported —
@@ -318,9 +329,10 @@ still collected and re-filed. It composes with `--by-extension`
 (`<owner>/<ext>/`), `--recursive`, `--copy`, `--exclude`, the
 `--only-*` filters, `--min-size`, `--rename-pattern`, `--max-depth`
 and dry-run. It cannot be combined with `--by-date`,
-`--by-type-date`, `--by-size` (each already chooses the whole sort)
-or `--flatten` — those combinations exit 2 before anything moves.
-A file whose owner cannot be read is skipped with a warning.
+`--by-type-date`, `--by-size`, `--by-mime` (each already chooses
+the whole sort) or `--flatten` — those combinations exit 2 before
+anything moves. A file whose owner cannot be read is skipped with
+a warning.
 
 ## Sort by permission (`--by-permission`)
 
@@ -356,11 +368,97 @@ It composes with `--by-extension` (`<class>/<ext>/`), `--recursive`,
 `--copy`, `--exclude`, the `--only-*` filters, `--min-size`,
 `--rename-pattern`, `--max-depth`, `--report-only` and dry-run. It
 cannot be combined with `--by-date`, `--by-type-date`, `--by-size`,
-`--by-owner` (each already chooses the whole sort) or `--flatten` —
+`--by-owner`, `--by-mime` (each already chooses the whole sort) or
+`--flatten` —
 those combinations exit 2 before anything moves. A file whose mode
 cannot be read is skipped with a warning. On Windows the mode bits
 are synthetic (read-only files report about `0444`, everything else
 about `0666`), so files land in `read-only` or `writable` there.
+
+## Sort by MIME type (`--by-mime`)
+
+With `--by-mime`, files are grouped by MIME type instead of by
+category: each file goes to `<folder>/<type>/<subtype>/` —
+`image/jpeg/photo.jpg`, `text/plain/notes.txt`,
+`application/pdf/report.pdf`, `audio/mpeg/song.mp3`.
+
+```bash
+python organize.py /path/to/messy-folder --apply --by-mime
+python organize.py /path/to/messy-folder --apply --by-mime --by-extension
+python organize.py /path/to/messy-folder --apply --by-mime --recursive
+```
+
+The MIME type is looked up from the file **extension** — a curated
+map for the extensions this tool categorizes (so `.ts` is
+`text/typescript` here, not a video stream, `.rs` is Rust, and
+`.key` is a Keynote file, not a PGP key, whatever the host's
+`mime.types` says), then the standard library's `mimetypes` table
+for anything else. File contents are **not** inspected: a text file
+renamed to `.jpg` is filed as `image/jpeg`, exactly as category
+mode trusts the extension. An extension with no known MIME type —
+or no extension at all — goes to `unknown/unknown/`.
+
+Everything else works the same as category mode: dry-run is still
+the default, name collisions still get a numeric suffix, and every
+`--apply` run writes the same `.organize-undo.json` log — so
+`--undo` reverses a `--by-mime` run exactly like a category run.
+Re-running is a no-op for files already in their own
+`<type>/<subtype>/` folder; with `--recursive`, a file sitting in a
+different MIME folder is still collected and re-filed. It composes
+with `--by-extension` (one more level inside: `image/jpeg/jpg/`),
+`--recursive`, `--copy`, `--exclude`, the `--only-*` filters,
+`--min-size`, `--rename-pattern`, `--max-depth`, `--report-only`,
+`--watch` and dry-run. It cannot be combined with `--by-date`,
+`--by-type-date`, `--by-size`, `--by-owner`, `--by-permission`
+(each already chooses the whole sort) or `--flatten` — those
+combinations exit 2 before anything moves.
+
+## Dedupe identical names (`--dedupe-names`)
+
+By default a name collision always creates a suffixed copy —
+`photo.jpg`, `photo-1.jpg`, `photo-2.jpg` — even when the incoming
+file is byte-for-byte the same content that is already filed.
+With `--dedupe-names`, that duplicate is **skipped with a note**
+instead:
+
+```
+Dedupe names: a file whose destination name already holds byte-identical content is skipped instead of creating a suffixed duplicate.
+  note: skipping photo.jpg — an identical duplicate already exists at images/photo.jpg (--dedupe-names); source left where it is
+
+0 of 0 file(s) moved.
+```
+
+```bash
+python organize.py /path/to/messy-folder --apply --dedupe-names
+python organize.py /path/to/messy-folder --apply --recursive --dedupe-names
+python organize.py /path/to/messy-folder --apply --by-mime --dedupe-names
+```
+
+How it decides, and how it composes:
+
+- The check covers the intended destination name, its
+  numeric-suffix variants already in the destination folder
+  (`photo-1.jpg`, `photo-2.jpg`, … — so a duplicate of
+  `photo-1.jpg` does not become `photo-2.jpg` just because
+  `photo.jpg` holds different content), and an identical file
+  earlier in the same run claiming that name. Content is compared
+  by size, then SHA-256.
+- The skipped source is **left exactly where it is** — this tool
+  never deletes files, so removing the duplicate is up to you —
+  and it is not recorded in the undo log. A same-named file with
+  **different** content still gets the usual numeric suffix and
+  appears in the "Renamed to avoid overwriting" report.
+- It composes with every sort mode (including `--by-mime`),
+  `--flatten` (a skipped duplicate keeps its subfolder, since the
+  file is still in it), `--rename-pattern` (the renamed name is
+  what is deduped), `--copy` (where it extends the identical-copy
+  skip to suffixed variants), `--report-only` (skipped duplicates
+  are not counted), `--watch` (a skipped duplicate stays put, so
+  it is re-checked and re-reported on every poll, like a move
+  that keeps failing), and dry-run (the plan shows the skip note).
+- With `--undo` it is ignored, like the filters: undo reverses
+  whatever the log records, and a skipped duplicate was never
+  logged.
 
 ## Watch mode (`--watch`)
 
@@ -421,7 +519,8 @@ Total: 3 file(s), 9 B in 2 destination folder(s).
 
 Grouping follows the sort mode: per category by default, per
 `YYYY/MM` with `--by-date`, per owner with `--by-owner`, per
-permission class with `--by-permission`, per bucket with
+permission class with `--by-permission`, per MIME type with
+`--by-mime`, per bucket with
 `--by-size`, finer with `--by-extension`, and the top level
 with `--flatten`. Filters (`--only-*`, `--exclude`, `--min-size`,
 `--recursive`, `--max-depth`) decide which files are counted. It
@@ -651,7 +750,9 @@ Renamed to avoid overwriting (1):
 
 The same report appears in a dry-run, so you can spot the collisions
 before applying. When nothing had to be renamed, no report section is
-printed.
+printed. With `--dedupe-names`, a collision whose content is
+byte-identical to what is already filed is skipped instead of
+renamed (see above); only different content gets the suffix.
 
 Every `--apply` run records each move (original path → destination path)
 in an undo log, by default `<folder>/.organize-undo.json`. Pass `--log PATH`
@@ -663,7 +764,12 @@ original location:
 
 - **Destination file gone?** If a moved file was deleted or moved again
   since the sort, that entry is skipped with a warning — there is nothing
-  to restore.
+  to restore. The same goes when a directory or symlink has replaced
+  the moved file at its destination: only regular files are ever
+  moved, so that directory/symlink is not the file that was
+  organized, and `--undo` leaves it exactly where it is (entry kept
+  in the log, exit 1) instead of moving it to the original location
+  and reporting success.
 - **Something now sits at the original location?** The entry is skipped
   with a warning and the existing file is **never overwritten**. The
   skipped entry stays in the log, so you can remove the blocker and run
@@ -694,7 +800,10 @@ The category is decided by the file extension (case-insensitive):
 
 - **Extension-based only.** The tool trusts the filename extension; it does
   not inspect file contents. A `.jpg` that is really a text file still goes
-  to `images`.
+  to `images` — and, with `--by-mime`, to `image/jpeg/` (the MIME type
+  is looked up from the extension, never sniffed from the bytes).
+  `--dedupe-names` is the one place contents are read, and only to
+  compare a would-be duplicate against what is already filed.
 - **Undo covers the last run only.** `--undo` reverses the most recent
   `--apply` for that folder. If you organize twice, only the second run
   can be undone; the first run's log is overwritten. Keep a backup of
@@ -703,8 +812,10 @@ The category is decided by the file extension (case-insensitive):
   falls back to copy-then-delete; on a full disk that can fail partway.
   A failed move is reported and the tool continues with the rest.
 - **Name collisions rename, they don't merge.** Two different files called
-  `photo.jpg` end up as `photo.jpg` and `photo-1.jpg` — the tool cannot tell
-  whether they are duplicates.
+  `photo.jpg` end up as `photo.jpg` and `photo-1.jpg`. With
+  `--dedupe-names` the tool can tell whether they are byte-identical
+  and skips the duplicate instead — but it still never deletes it;
+  the skipped source stays where it was for you to remove.
 - **Symlinks are never moved.** A symlink is left exactly where it is
   — moving one into a subfolder can break a relative target — and the
   target file itself is organized normally. Skipped symlinks are
