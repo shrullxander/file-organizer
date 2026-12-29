@@ -49,12 +49,18 @@ fnmatch's "*" crosses "/"; relative-path patterns are now matched
 segment-wise, with "**" for any depth), --by-mime and
 --dedupe-names (v1.16.0), and the undo-replaced-file bug (v1.16.0
 fix: --undo moved a directory/symlink that had replaced the moved
-file back to the original location and reported success).
+file back to the original location and reported success),
+--by-content-hash and --report-json (v1.17.0), and the
+--by-extension loose-file bug (v1.17.0 fix: a file loose in its
+destination folder, e.g. images/photo.jpg, was skipped as already
+sorted even with --by-extension, so a recursive re-run never filed
+it into images/jpg/).
 """
 
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import io
 import json
 import os
@@ -1894,8 +1900,8 @@ class OrganizeTestCase(unittest.TestCase):
         self.make_file("sub/mid.jpg")
         self.make_file("sub/deeper/deep.jpg")
 
-    def test_version_is_1_16_0(self) -> None:
-        self.assertEqual(organize.__version__, "1.16.0")
+    def test_version_is_1_17_0(self) -> None:
+        self.assertEqual(organize.__version__, "1.17.0")
 
     def test_max_depth_1_is_top_level_only(self) -> None:
         self.build_tree()
@@ -2742,6 +2748,318 @@ class OrganizeTestCase(unittest.TestCase):
             (self.folder / ".organize-undo.json").read_text())["moves"]
         self.assertEqual(len(entries), 1)
         self.assertTrue(entries[0]["from"].endswith("photo.jpg"))
+
+    # -- --by-content-hash (v1.17.0) --------------------------------------
+    # <prefix>/ folders: first two hex chars of the SHA-256.
+    # Identical contents land together; empty/unreadable files are
+    # skipped with a warning.
+
+    def hash_prefix(self, content: str) -> str:
+        return hashlib.sha256(content.encode()).hexdigest()[:2]
+
+    def test_by_content_hash_sorts_by_sha256_prefix(self) -> None:
+        self.make_file("a.txt", "hello")
+        self.make_file("b.txt", "hello")   # identical: same folder
+        self.make_file("c.txt", "world")
+        code, out, _ = self.run_main(
+            self.folder, "--apply", "--by-content-hash")
+        self.assertEqual(code, 0, out)
+        self.assertIn("Sort by content hash", out)
+        hello = self.hash_prefix("hello")
+        world = self.hash_prefix("world")
+        self.assertEqual(self.tree(), {
+            f"{hello}/a.txt", f"{hello}/b.txt", f"{world}/c.txt",
+            ".organize-undo.json"})
+
+    def test_content_hash_prefix_unit_and_empty(self) -> None:
+        f = self.make_file("a.txt", "hello")
+        self.assertEqual(
+            organize.content_hash_prefix(f), self.hash_prefix("hello"))
+        self.assertEqual(len(organize.content_hash_prefix(f)), 2)
+        empty = self.make_file("empty.txt", "")
+        self.assertIsNone(organize.content_hash_prefix(empty))
+
+    def test_by_content_hash_empty_file_skipped_with_warning(self) -> None:
+        self.make_file("a.txt", "hello")
+        self.make_file("empty.txt", "")
+        code, out, err = self.run_main(
+            self.folder, "--apply", "--by-content-hash")
+        self.assertEqual(code, 0, out + err)
+        self.assertIn("empty file, nothing to hash", err)
+        self.assertEqual(self.tree(), {
+            f"{self.hash_prefix('hello')}/a.txt", "empty.txt",
+            ".organize-undo.json"})
+
+    def test_by_content_hash_unreadable_file_skipped(self) -> None:
+        self.make_file("good.txt", "hello")
+        self.make_file("bad.txt", "world")
+        real = organize.content_hash_prefix
+
+        def flaky(path: Path) -> str | None:
+            if path.name == "bad.txt":
+                raise PermissionError("denied")
+            return real(path)
+
+        with mock.patch.object(
+                organize, "content_hash_prefix", side_effect=flaky):
+            code, out, err = self.run_main(
+                self.folder, "--apply", "--by-content-hash")
+        self.assertEqual(code, 0, out + err)
+        self.assertIn("could not read file contents", err)
+        self.assertEqual(self.tree(), {
+            f"{self.hash_prefix('hello')}/good.txt", "bad.txt",
+            ".organize-undo.json"})
+
+    def test_by_content_hash_dry_run_and_undo(self) -> None:
+        self.make_file("a.txt", "hello")
+        code, out, _ = self.run_main(self.folder, "--by-content-hash")
+        self.assertEqual(code, 0, out)
+        self.assertIn(f"{self.hash_prefix('hello')}/a.txt", out)
+        self.assertEqual(self.tree(), {"a.txt"})
+        code, _, _ = self.run_main(
+            self.folder, "--apply", "--by-content-hash")
+        self.assertEqual(code, 0)
+        code, out, _ = self.run_main(
+            self.folder, "--undo", "--by-content-hash")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.tree(), {"a.txt"})
+
+    def test_by_content_hash_rerun_noop_and_wrong_prefix_refiled(
+            self) -> None:
+        self.make_file("a.txt", "hello")
+        code, _, _ = self.run_main(
+            self.folder, "--apply", "--by-content-hash")
+        self.assertEqual(code, 0)
+        code, out, _ = self.run_main(
+            self.folder, "--apply", "--by-content-hash", "--recursive")
+        self.assertEqual(code, 0, out)
+        self.assertIn("Nothing to organize", out)
+        # Filed under a wrong prefix folder by hand: re-filed.
+        wrong = "00" if self.hash_prefix("world") != "00" else "ff"
+        self.make_file(f"{wrong}/c.txt", "world")
+        code, out, _ = self.run_main(
+            self.folder, "--apply", "--by-content-hash", "--recursive")
+        self.assertEqual(code, 0, out)
+        self.assertIn(f"{self.hash_prefix('world')}/c.txt", self.tree())
+        self.assertNotIn(f"{wrong}/c.txt", self.tree())
+
+    def test_by_content_hash_composes_extension_copy_exclude_report(
+            self) -> None:
+        self.make_file("a.txt", "hello")
+        self.make_file("skip.tmp", "world")
+        code, out, _ = self.run_main(
+            self.folder, "--report-only", "--by-content-hash",
+            "--exclude", "*.tmp")
+        self.assertEqual(code, 0, out)
+        self.assertIn(f"{self.hash_prefix('hello')}: 1 file(s), 5 B", out)
+        code, out, _ = self.run_main(
+            self.folder, "--apply", "--by-content-hash",
+            "--by-extension", "--copy", "--exclude", "*.tmp")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.tree(), {
+            "a.txt", "skip.tmp",
+            f"{self.hash_prefix('hello')}/txt/a.txt",
+            ".organize-undo.json"})
+
+    def test_by_content_hash_conflicts_exit_2(self) -> None:
+        self.make_file("a.txt", "hello")
+        for flag in ("--by-date", "--by-type-date", "--by-size",
+                     "--by-owner", "--by-permission", "--by-mime",
+                     "--flatten"):
+            code, _, err = self.run_main(
+                self.folder, "--apply", "--by-content-hash", flag)
+            self.assertEqual(code, 2, flag)
+            self.assertIn("--by-content-hash", err)
+        self.assertEqual(self.tree(), {"a.txt"})
+
+    # -- --report-json (v1.17.0) -------------------------------------------
+    # stdout is exactly one JSON document; warnings stay on stderr.
+
+    def test_report_json_dry_run_is_pure_json(self) -> None:
+        self.make_file("photo.jpg", "img")
+        self.make_file("skip.tmp", "tmp")
+        code, out, _ = self.run_main(
+            self.folder, "--report-json", "--exclude", "*.tmp")
+        self.assertEqual(code, 0, out)
+        report = json.loads(out)  # whole stdout must parse
+        self.assertEqual(report["version"], "1.17.0")
+        self.assertEqual(report["mode"], "dry-run")
+        self.assertEqual(report["action"], "move")
+        self.assertEqual(report["sort"], "category")
+        self.assertEqual(report["counts"]["planned"], 1)
+        self.assertEqual(report["counts"]["moved"], 0)
+        self.assertEqual(report["planned"], [{
+            "source": "photo.jpg",
+            "destination": "images/photo.jpg"}])
+        self.assertEqual(report["moved"], [])
+        self.assertEqual(report["skipped"], [{
+            "source": "skip.tmp", "reason": "excluded"}])
+        self.assertEqual(report["destinations"], [{
+            "folder": "images", "files": 1, "bytes": 3}])
+        self.assertIsNone(report["undo_log"])
+        self.assertEqual(self.tree(), {"photo.jpg", "skip.tmp"})
+
+    def test_report_json_apply_moved_renamed_and_undo_log(self) -> None:
+        self.make_file("images/photo.jpg", "old")
+        self.make_file("photo.jpg", "new!")
+        code, out, _ = self.run_main(
+            self.folder, "--apply", "--report-json")
+        self.assertEqual(code, 0, out)
+        report = json.loads(out)
+        self.assertEqual(report["mode"], "apply")
+        self.assertEqual(report["moved"], [{
+            "source": "photo.jpg",
+            "destination": "images/photo-1.jpg"}])
+        self.assertEqual(report["renamed"], report["moved"])
+        self.assertEqual(report["counts"]["renamed"], 1)
+        self.assertTrue(report["undo_log"].endswith(
+            ".organize-undo.json"))
+        self.assertEqual(self.tree(), {
+            "images/photo.jpg", "images/photo-1.jpg",
+            ".organize-undo.json"})
+
+    def test_report_json_weird_filenames_round_trip(self) -> None:
+        name = 'weird "quoted"\n\u00fcn\u00efcode.txt'
+        self.make_file(name, "x")
+        code, out, _ = self.run_main(
+            self.folder, "--apply", "--report-json")
+        self.assertEqual(code, 0, out)
+        report = json.loads(out)
+        self.assertEqual(report["moved"][0]["source"], name)
+        self.assertEqual(
+            report["moved"][0]["destination"], f"docs/{name}")
+
+    def test_report_json_copy_and_identical_copy_skipped(self) -> None:
+        self.make_file("photo.jpg", "img")
+        code, out, _ = self.run_main(
+            self.folder, "--apply", "--copy", "--report-json")
+        self.assertEqual(code, 0, out)
+        report = json.loads(out)
+        self.assertEqual(report["action"], "copy")
+        self.assertEqual(report["counts"]["copied"], 1)
+        self.assertEqual(report["counts"]["moved"], 0)
+        # Re-run: identical copy is skipped, with the reason recorded
+        # in JSON instead of a human note on stdout.
+        code, out, _ = self.run_main(
+            self.folder, "--apply", "--copy", "--report-json")
+        self.assertEqual(code, 0, out)
+        report = json.loads(out)
+        self.assertEqual(report["counts"]["copied"], 0)
+        self.assertIn(
+            {"source": "photo.jpg", "reason": "identical-copy",
+             "existing": "images/photo.jpg"},
+            report["skipped"])
+
+    def test_report_json_report_only_and_by_content_hash(self) -> None:
+        self.make_file("a.txt", "hello")
+        self.make_file("empty.txt", "")
+        code, out, err = self.run_main(
+            self.folder, "--report-only", "--report-json",
+            "--by-content-hash")
+        self.assertEqual(code, 0, out + err)
+        report = json.loads(out)
+        self.assertEqual(report["mode"], "report-only")
+        self.assertEqual(report["sort"], "by-content-hash")
+        self.assertEqual(report["destinations"], [{
+            "folder": self.hash_prefix("hello"),
+            "files": 1, "bytes": 5}])
+        self.assertIn(
+            {"source": "empty.txt", "reason": "empty-file"},
+            report["skipped"])
+        self.assertEqual(self.tree(), {"a.txt", "empty.txt"})
+
+    def test_report_json_empty_folder_and_failed_move(self) -> None:
+        code, out, _ = self.run_main(self.folder, "--report-json")
+        self.assertEqual(code, 0, out)
+        report = json.loads(out)
+        self.assertEqual(report["counts"], {
+            "planned": 0, "moved": 0, "copied": 0,
+            "skipped": 0, "renamed": 0, "failed": 0})
+        # A same-named excluded file blocks its destination folder:
+        # the move fails, exit 1, and the JSON still parses.
+        self.make_file("images", "blocker")
+        self.make_file("photo.jpg", "img")
+        code, out, err = self.run_main(
+            self.folder, "--apply", "--report-json",
+            "--exclude", "images")
+        self.assertEqual(code, 1, out + err)
+        report = json.loads(out)
+        self.assertEqual(report["counts"]["failed"], 1)
+        self.assertEqual(report["failed"][0]["source"], "photo.jpg")
+        self.assertEqual(
+            report["failed"][0]["destination"], "images/photo.jpg")
+        self.assertIn("error", report["failed"][0])
+
+    def test_report_json_conflicts_exit_2_no_json(self) -> None:
+        self.make_file("photo.jpg", "img")
+        for argv in (("--undo", "--report-json"),
+                     ("--apply", "--watch", "--report-json")):
+            code, out, err = self.run_main(self.folder, *argv)
+            self.assertEqual(code, 2, argv)
+            self.assertIn("--report-json", err)
+            self.assertEqual(out, "")
+        self.assertEqual(self.tree(), {"photo.jpg"})
+
+    def test_report_json_flatten_would_remove_directories(self) -> None:
+        self.make_file("sub/photo.jpg", "img")
+        code, out, _ = self.run_main(
+            self.folder, "--flatten", "--report-json")
+        self.assertEqual(code, 0, out)
+        report = json.loads(out)
+        self.assertEqual(report["sort"], "flatten")
+        self.assertEqual(report["planned"], [{
+            "source": "sub/photo.jpg", "destination": "photo.jpg"}])
+        self.assertEqual(report["would_remove_directories"], ["sub"])
+        self.assertEqual(report["removed_directories"], [])
+
+    # -- --by-extension loose-file bug (v1.17.0 fix) -----------------------
+    # A file loose in its destination folder (images/photo.jpg) was
+    # skipped as already sorted even with --by-extension, so a
+    # recursive re-run never filed it into images/jpg/.
+
+    def test_by_extension_recursive_refiles_loose_category_file(
+            self) -> None:
+        self.make_file("images/photo.jpg", "img")
+        self.make_file("images/png/pic.png", "png")  # already sorted
+        code, out, _ = self.run_main(
+            self.folder, "--apply", "--recursive", "--by-extension")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.tree(), {
+            "images/jpg/photo.jpg", "images/png/pic.png",
+            ".organize-undo.json"})
+        # Re-run is a no-op now that the ext level exists.
+        code, out, _ = self.run_main(
+            self.folder, "--apply", "--recursive", "--by-extension")
+        self.assertEqual(code, 0, out)
+        self.assertIn("Nothing to organize", out)
+
+    def test_by_extension_recursive_refiles_loose_date_file(self) -> None:
+        f = self.make_file("2024/03/pic.png", "png")
+        set_mtime(f, 2024, 3)
+        code, out, _ = self.run_main(
+            self.folder, "--apply", "--recursive", "--by-date",
+            "--by-extension")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.tree(), {
+            "2024/03/png/pic.png", ".organize-undo.json"})
+
+    def test_by_extension_recursive_refiles_loose_mime_file(self) -> None:
+        self.make_file("image/jpeg/photo.jpg", "img")
+        code, out, _ = self.run_main(
+            self.folder, "--apply", "--recursive", "--by-mime",
+            "--by-extension")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.tree(), {
+            "image/jpeg/jpg/photo.jpg", ".organize-undo.json"})
+
+    def test_by_extension_recursive_refiles_loose_size_file(self) -> None:
+        self.make_file("tiny/photo.jpg", "img")
+        code, out, _ = self.run_main(
+            self.folder, "--apply", "--recursive", "--by-size",
+            "--by-extension")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.tree(), {
+            "tiny/jpg/photo.jpg", ".organize-undo.json"})
 
 
 if __name__ == "__main__":

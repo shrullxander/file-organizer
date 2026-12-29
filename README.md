@@ -12,7 +12,10 @@ permission bits. With `--by-mime` it sorts into `<type>/<subtype>`
 folders (`image/jpeg/`, `text/plain/`, …) by MIME type. With
 `--dedupe-names`, a file whose destination name already holds
 byte-identical content is skipped instead of creating a suffixed
-duplicate. With `--watch` it keeps polling and files new
+duplicate. With `--by-content-hash` it sorts by file contents
+into SHA-256 prefix folders (`2c/`, `48/`, …), and with
+`--report-json` the run report is one machine-readable JSON
+document on stdout instead of human text. With `--watch` it keeps polling and files new
 files as they appear. With `--flatten` it does
 the opposite: it pulls every file out of subfolders back to the top
 level and removes the directories left empty. With `--report-only`
@@ -20,6 +23,8 @@ it just prints counts and total sizes per destination folder and
 moves nothing.
 
 Python 3.10+, standard library only — nothing to install.
+
+Version: 1.17.0 (`python organize.py --version`).
 
 ## The safety rule
 
@@ -140,6 +145,13 @@ python organize.py /path/to/messy-folder --apply --by-mime
 
 # Skip byte-identical name duplicates instead of photo-1.jpg pile-ups
 python organize.py /path/to/messy-folder --apply --dedupe-names
+
+# Sort by content hash (first two hex chars of the SHA-256: 2c/, 48/, ...)
+python organize.py /path/to/messy-folder --apply --by-content-hash
+
+# Machine-readable JSON report on stdout (dry-run, apply, or report-only)
+python organize.py /path/to/messy-folder --report-json
+python organize.py /path/to/messy-folder --apply --report-json
 
 # Watch: keep organizing new files as they appear (Ctrl-C stops)
 python organize.py /path/to/messy-folder --apply --watch
@@ -292,7 +304,10 @@ with `--by-date` (both choose how files are sorted) or `--flatten`.
 With `--by-extension`, each destination folder gets one subfolder per
 extension: `images/jpg/`, `images/png/`, `docs/pdf/`, and so on
 (extension without the dot, lowercase). Files with no extension go to
-`no-extension/`. It composes with `--by-date` (`2024/03/jpg/`), and
+`no-extension/`. With `--recursive`, a file still loose in its
+destination folder (`images/photo.jpg`, no extension level yet) is
+collected and filed into `images/jpg/` — "already sorted" requires
+the extension level too. It composes with `--by-date` (`2024/03/jpg/`), and
 with `--recursive`, `--exclude`, the `--only-*` filters, and dry-run;
 every `--apply` run writes the same undo log. It cannot be combined
 with `--flatten` — flattening pulls files to the top level, leaving no
@@ -413,6 +428,110 @@ with `--by-extension` (one more level inside: `image/jpeg/jpg/`),
 (each already chooses the whole sort) or `--flatten` — those
 combinations exit 2 before anything moves.
 
+## Sort by content hash (`--by-content-hash`)
+
+With `--by-content-hash`, files are grouped by their contents
+instead of by type: each file goes to `<folder>/<prefix>/`, where
+`<prefix>` is the **first two hex characters of the file's
+SHA-256** — a file whose hash starts `2cf24d…` goes to `2c/`,
+git-object style. Identical contents always land in the same
+folder; different contents that share a prefix do too (256
+folders at most), and name collisions inside a prefix folder still
+get the numeric suffix (or the `--dedupe-names` skip). Contents
+are read as a stream, never loaded whole.
+
+```bash
+python organize.py /path/to/messy-folder --apply --by-content-hash
+python organize.py /path/to/messy-folder --apply --by-content-hash --by-extension
+python organize.py /path/to/messy-folder --apply --by-content-hash --recursive
+```
+
+An **empty file** has nothing to hash and is skipped with a
+warning (filing every empty file under the empty hash's prefix
+would pretend they share content they do not have); a file whose
+contents **cannot be read** is skipped with a warning too —
+neither aborts the run. Everything else works the same as
+category mode: dry-run is still the default, and every `--apply`
+run writes the same `.organize-undo.json` log, so `--undo`
+reverses a `--by-content-hash` run exactly like any other.
+Re-running is a no-op for files already in their own prefix
+folder — verifying that re-reads the file, so a recursive
+`--watch` re-hashes sorted files on every poll (prefer a
+non-recursive watch) — and with `--recursive`, a file sitting in
+a different prefix folder is still collected and re-filed. It
+composes with `--by-extension` (`<prefix>/<ext>/`), `--recursive`,
+`--copy`, `--exclude`, the `--only-*` filters, `--min-size`,
+`--rename-pattern`, `--max-depth`, `--dedupe-names`,
+`--report-only`, `--report-json`, `--watch` and dry-run. It
+cannot be combined with `--by-date`, `--by-type-date`,
+`--by-size`, `--by-owner`, `--by-permission`, `--by-mime` (each
+already chooses the whole sort) or `--flatten` — those
+combinations exit 2 before anything moves.
+
+## JSON report (`--report-json`)
+
+With `--report-json`, stdout is **exactly one JSON document**
+describing the run — headers and human notes are suppressed,
+warnings still go to stderr — so the output can be piped straight
+into `jq` or another program:
+
+```bash
+python organize.py /path/to/messy-folder --report-json            # dry-run plan as JSON
+python organize.py /path/to/messy-folder --apply --report-json
+python organize.py /path/to/messy-folder --report-only --report-json --by-content-hash
+```
+
+```json
+{
+  "version": "1.17.0",
+  "folder": "/path/to/messy-folder",
+  "mode": "apply",
+  "action": "move",
+  "sort": "category",
+  "options": { "by_extension": false, "recursive": false, "...": "..." },
+  "counts": { "planned": 1, "moved": 1, "copied": 0,
+              "skipped": 1, "renamed": 0, "failed": 0 },
+  "planned": [{ "source": "photo.jpg",
+                "destination": "images/photo.jpg" }],
+  "moved":   [{ "source": "photo.jpg",
+                "destination": "images/photo.jpg" }],
+  "copied": [], "renamed": [],
+  "skipped": [{ "source": "skip.tmp", "reason": "excluded" }],
+  "failed": [],
+  "destinations": [{ "folder": "images", "files": 1, "bytes": 3 }],
+  "removed_directories": [], "would_remove_directories": [],
+  "undo_log": "/path/to/messy-folder/.organize-undo.json"
+}
+```
+
+- `mode` is `dry-run`, `apply` or `report-only`; `action` is
+  `move` or `copy`; `sort` names the sort mode (`category`,
+  `by-date`, `by-content-hash`, `flatten`, …) and `options`
+  records the other flags.
+- `planned` is every move/copy the plan made; `moved`/`copied`
+  are the ones that actually happened (empty in dry-run and
+  report-only); `renamed` lists collision renames (planned ones
+  in dry-run/report-only, successful ones in apply); `failed`
+  lists attempted moves/copies that failed, with the error.
+- `skipped` lists every file encountered during the traversal
+  that was left alone, with a `reason`: `excluded`, `only-filter`,
+  `min-size`, `max-depth`, `dotfile`, `hidden-directory`,
+  `symlink`, `already-sorted`, `identical-duplicate`,
+  `identical-copy`, `empty-file`, `unreadable-content`, and
+  friends. Files in subfolders a non-recursive run never looks
+  into are not listed.
+- Paths are relative to the folder, in posix form. Quotes,
+  newlines and unicode in file names are JSON-escaped, so the
+  document is valid whatever the names contain and parsing it
+  recovers the exact names.
+- It composes with dry-run, `--apply`, `--copy`, `--report-only`
+  and every sort mode and filter. It cannot be combined with
+  `--undo` (undo has no organize report) or `--watch` (each poll
+  would print another JSON document, so stdout would not be one
+  valid document) — those exit 2 and print no JSON. A partially
+  failed `--apply` still prints the JSON report, failures listed,
+  and exits 1.
+
 ## Dedupe identical names (`--dedupe-names`)
 
 By default a name collision always creates a suffixed copy —
@@ -520,7 +639,7 @@ Total: 3 file(s), 9 B in 2 destination folder(s).
 Grouping follows the sort mode: per category by default, per
 `YYYY/MM` with `--by-date`, per owner with `--by-owner`, per
 permission class with `--by-permission`, per MIME type with
-`--by-mime`, per bucket with
+`--by-mime`, per hash prefix with `--by-content-hash`, per bucket with
 `--by-size`, finer with `--by-extension`, and the top level
 with `--flatten`. Filters (`--only-*`, `--exclude`, `--min-size`,
 `--recursive`, `--max-depth`) decide which files are counted. It
@@ -802,8 +921,12 @@ The category is decided by the file extension (case-insensitive):
   not inspect file contents. A `.jpg` that is really a text file still goes
   to `images` — and, with `--by-mime`, to `image/jpeg/` (the MIME type
   is looked up from the extension, never sniffed from the bytes).
-  `--dedupe-names` is the one place contents are read, and only to
-  compare a would-be duplicate against what is already filed.
+  Contents are read in only two places: `--dedupe-names`, to compare
+  a would-be duplicate against what is already filed, and
+  `--by-content-hash`, which hashes every file it organizes (and,
+  in recursive mode, re-hashes files already in a prefix folder to
+  verify they belong there) — expect it to be slower on large
+  files, and note empty files are skipped in that mode.
 - **Undo covers the last run only.** `--undo` reverses the most recent
   `--apply` for that folder. If you organize twice, only the second run
   can be undone; the first run's log is overwritten. Keep a backup of

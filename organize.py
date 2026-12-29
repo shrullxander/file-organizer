@@ -56,6 +56,8 @@ Usage:
     python organize.py <folder> --apply --by-owner  # folder per file owner
     python organize.py <folder> --apply --by-permission  # private/executable/read-only/writable
     python organize.py <folder> --apply --by-mime       # image/jpeg, text/plain, ...
+    python organize.py <folder> --apply --by-content-hash  # sha256 prefix folders (ab/, ...)
+    python organize.py <folder> --apply --report-json   # machine-readable JSON report on stdout
     python organize.py <folder> --apply --dedupe-names  # skip byte-identical name duplicates
     python organize.py <folder> --apply --watch     # keep organizing new files (Ctrl-C stops)
     python organize.py <folder> --report-only       # counts/sizes, move nothing
@@ -277,6 +279,47 @@ for files already in their own <type>/<subtype>/ folder; a file in a
 different MIME folder is still collected in --recursive mode and
 re-filed.
 
+--by-content-hash sorts by file contents instead of by type: each
+file goes to <folder>/<prefix>/, where <prefix> is the first two
+hex characters of the file's SHA-256 (e.g. a file whose hash starts
+2cf24d... goes to 2c/), git-object style. Identical contents always
+land in the same folder; different contents that share a prefix do
+too (256 folders at most), and name collisions inside a prefix
+folder still get the numeric suffix (or the --dedupe-names skip).
+Contents are read as a stream, never loaded whole. An empty file
+has nothing to hash and a file whose contents cannot be read is
+skipped with a warning — neither aborts the run. It composes with
+--by-extension (<prefix>/<ext>/), --recursive, --copy, --exclude,
+the --only-* filters, --min-size, --rename-pattern, --max-depth,
+--dedupe-names, --report-only, --report-json, --watch and dry-run,
+and every --apply run writes the same undo log, so --undo reverses
+it exactly like any other mode. It cannot be combined with
+--by-date, --by-type-date, --by-size, --by-owner, --by-permission,
+--by-mime (each already chooses the whole sort) or --flatten:
+those combinations exit 2 before anything moves. Re-runs are
+no-ops for files already in their own prefix folder (verifying
+that re-reads the file, so a recursive --watch re-hashes sorted
+files on every poll — prefer a non-recursive watch); a file in a
+different prefix folder is still collected in --recursive mode
+and re-filed.
+
+--report-json makes the run's report machine-readable: stdout is
+exactly one JSON document (headers and human notes are suppressed;
+warnings still go to stderr) describing the run — mode
+(dry-run/apply/report-only), action (move/copy), sort mode and
+options, counts, and lists of planned, moved, copied, renamed
+(collision renames), skipped (with a reason per file: excluded,
+already-sorted, identical-duplicate, empty-file, ...), failed
+moves, destination-folder totals, removed/would-remove
+directories (flatten), and the undo-log path when one was written.
+Paths are relative to the folder, in posix form. It composes with
+dry-run, --apply, --copy, --report-only and every sort mode and
+filter. It cannot be combined with --undo (undo has no organize
+report) or --watch (each poll would print another JSON document,
+so stdout would not be one valid document): those exit 2. A usage
+error (exit 2) prints no JSON; a partially failed --apply still
+prints the JSON report, with the failures listed, and exits 1.
+
 --dedupe-names changes name-collision handling: when the destination
 name a file would land under already holds a byte-identical file —
 the intended name itself, a numeric-suffix variant of it
@@ -326,7 +369,7 @@ files, and how many bytes in total, would land in each destination
 folder under the chosen sort mode and filters (per category by
 default, per YYYY/MM with --by-date, per owner with --by-owner,
 per permission class with --by-permission, per MIME type with
---by-mime, per bucket with --by-size, finer with --by-extension, the top level with
+--by-mime, per hash prefix with --by-content-hash, per bucket with --by-size, finer with --by-extension, the top level with
 --flatten). It moves and copies nothing and writes no undo log, so
 combining it with --apply, --copy or --undo is refused (exit 2) —
 those flags would promise an action the report deliberately does not
@@ -363,7 +406,7 @@ try:
 except ImportError:  # e.g. Windows — owner falls back to the uid
     pwd = None  # type: ignore[assignment]
 
-__version__ = "1.16.0"
+__version__ = "1.17.0"
 
 # Extension -> category. Extensions are matched case-insensitively.
 CATEGORIES: dict[str, set[str]] = {
@@ -601,6 +644,33 @@ def extension_folder(path: Path) -> str:
     landing loose in the category folder."""
     ext = path.suffix.lower().lstrip(".")
     return ext if ext else "no-extension"
+
+
+# --by-content-hash folder names: the first this many hex characters
+# of the file's SHA-256 (2 = at most 256 folders, git-object style).
+CONTENT_HASH_PREFIX_LEN = 2
+
+
+def content_hash_prefix(path: Path) -> str | None:
+    """Return the --by-content-hash folder name for a file.
+
+    The first CONTENT_HASH_PREFIX_LEN hex characters of the file's
+    SHA-256, read as a stream so large files are never loaded whole.
+    An empty file returns None — there is no content to hash, and
+    filing every empty file under the empty hash's prefix (e3/)
+    would pretend they share content they do not have; the caller
+    skips it with a warning instead. Raises OSError when the file
+    cannot be read; the caller skips it with a warning too.
+    """
+    digest = hashlib.sha256()
+    saw_bytes = False
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            saw_bytes = True
+            digest.update(chunk)
+    if not saw_bytes:
+        return None
+    return digest.hexdigest()[:CONTENT_HASH_PREFIX_LEN]
 
 
 # Placeholders a --rename-pattern may use.
@@ -906,6 +976,9 @@ def collect_files(
     by_owner: bool = False,
     by_permission: bool = False,
     by_mime: bool = False,
+    by_extension: bool = False,
+    by_content_hash: bool = False,
+    events: list[dict] | None = None,
 ) -> list[Path]:
     """Collect the files to organize (top level, or all levels if recursive).
 
@@ -937,6 +1010,22 @@ def collect_files(
     with --flatten it limits how deep the flatten reaches. It must
     be >= 1 when given.
 
+    With ``by_extension`` the destination has one more level
+    (<category>/<ext>/<name> and friends), so "already sorted"
+    requires that level too: a file loose in its category folder
+    (images/photo.jpg) is collected in recursive mode and filed
+    into images/jpg/. (That used to be skipped as already sorted
+    in every mode, so adding --by-extension to a recursive re-run
+    never refined files an earlier run had filed without it.)
+    With ``by_content_hash`` the destination is the file's SHA-256
+    prefix folder (see content_hash_prefix); only a file already
+    under its OWN prefix is sorted, and an empty or unreadable
+    file is collected so plan_moves() can warn and skip it.
+    When ``events`` is a list (--report-json), every skipped file
+    encountered is recorded there as {"source", "reason", ...}
+    with the first reason that applied; directories are not
+    recorded. Human output is unchanged either way.
+
     With --flatten the collection is different: every file sitting in a
     subfolder at any depth is collected (flattening is inherently
     recursive, so the ``recursive`` flag changes nothing), files already
@@ -952,6 +1041,17 @@ def collect_files(
     files: list[Path] = []
     skipped_symlinks = 0
 
+    def record_skip(entry: Path, reason: str,
+                    detail: str | None = None) -> None:
+        if events is not None:
+            event: dict[str, str] = {
+                "source": entry.relative_to(folder).as_posix(),
+                "reason": reason,
+            }
+            if detail is not None:
+                event["detail"] = detail
+            events.append(event)
+
     if recursive or flatten or max_depth is not None:
         iterator = folder.rglob("*")
     else:
@@ -965,6 +1065,8 @@ def collect_files(
             # never collected, and not even counted as a skipped
             # symlink — as far as this run is concerned it is
             # outside the traversal.
+            if entry.is_symlink() or entry.is_file():
+                record_skip(entry, "max-depth")
             continue
         if entry.is_symlink():
             # A symlink is never moved, even when it points at a regular
@@ -973,12 +1075,15 @@ def collect_files(
             # itself moved to docs/). The target file is organized as
             # usual when it is collected in its own right.
             skipped_symlinks += 1
+            record_skip(entry, "symlink")
             continue
         if not entry.is_file():
             continue
         if entry.name.startswith("."):
+            record_skip(entry, "dotfile")
             continue
         if entry.resolve() == script_path:
+            record_skip(entry, "script")
             continue
         if skip_paths and entry.resolve() in skip_paths:
             # The undo log itself (a custom --log inside the folder):
@@ -987,6 +1092,7 @@ def collect_files(
             # log file's own move, and --undo can no longer restore
             # the real files. The default log is a dotfile and was
             # already skipped above; this covers a non-dotfile --log.
+            record_skip(entry, "undo-log")
             continue
         # Never touch files inside a hidden directory. In recursive mode
         # rglob descends into .git, .venv and the like, and a file such
@@ -995,13 +1101,17 @@ def collect_files(
         # run moved those files into a category folder, corrupting the
         # hidden directory's contents.
         if any(part.startswith(".") for part in rel_parts[:-1]):
+            record_skip(entry, "hidden-directory")
             continue
         if flatten and len(rel_parts) == 1:
             # Already at the top level — nothing to flatten.
+            record_skip(entry, "already-at-top-level")
             continue
         if only_extensions is not None and entry.suffix.lower() not in only_extensions:
+            record_skip(entry, "only-filter")
             continue
         if exclude_patterns and matches_exclude(entry, folder, exclude_patterns):
+            record_skip(entry, "excluded")
             continue
         if min_size is not None:
             # Only organize files at or above the minimum size; smaller
@@ -1016,8 +1126,10 @@ def collect_files(
                     f"could not read file size: {exc}",
                     file=sys.stderr,
                 )
+                record_skip(entry, "unreadable-size", str(exc))
                 continue
             if size < min_size:
+                record_skip(entry, "min-size")
                 continue
         # Skip files already sitting in a destination folder so re-runs
         # are idempotent. A destination folder is a DIRECT child of the
@@ -1036,14 +1148,50 @@ def collect_files(
         # In --flatten mode this check is skipped: the destination is
         # the top level, so no file can already be "in" it.
         if not flatten:
-            if by_mime:
+            def extension_level_ok(index: int) -> bool:
+                # With --by-extension the destination has an <ext>
+                # level at rel_parts[index]; a file counts as
+                # already sorted only when that level is present
+                # and is the file's own extension folder. A file
+                # loose above it (images/photo.jpg) or under a
+                # different extension folder is collected and
+                # filed properly.
+                return (
+                    not by_extension
+                    or (len(rel_parts) > index + 1
+                        and rel_parts[index] == extension_folder(entry))
+                )
+
+            already_sorted = False
+            if by_content_hash:
+                # Destination is <prefix>/<name> (plus an optional
+                # <ext> level). Only a file already under its OWN
+                # SHA-256 prefix is sorted; a file in a different
+                # prefix folder is collected and re-filed. An empty
+                # file (prefix None) or one whose contents cannot
+                # be read is collected anyway — plan_moves() warns
+                # and skips it.
+                if len(rel_parts) >= 2:
+                    try:
+                        prefix = content_hash_prefix(entry)
+                    except OSError:
+                        prefix = None
+                    already_sorted = (
+                        prefix is not None
+                        and rel_parts[0] == prefix
+                        and extension_level_ok(1)
+                    )
+            elif by_mime:
                 # Destination is <type>/<subtype>/<name> (plus an
                 # optional <ext> level with --by-extension). Only a
                 # file already under its OWN MIME type/subtype is
                 # sorted; a file in a different MIME folder is
                 # collected and re-filed.
-                if len(rel_parts) >= 3 and rel_parts[:2] == mime_folder_parts(entry):
-                    continue
+                already_sorted = (
+                    len(rel_parts) >= 3
+                    and rel_parts[:2] == mime_folder_parts(entry)
+                    and extension_level_ok(2)
+                )
             elif by_permission:
                 # Destination is <class>/<name> (plus an optional
                 # <ext> level with --by-extension). Only a file
@@ -1055,11 +1203,10 @@ def collect_files(
                 if len(rel_parts) >= 2:
                     try:
                         already_sorted = (
-                            rel_parts[0] == permission_folder(entry))
+                            rel_parts[0] == permission_folder(entry)
+                            and extension_level_ok(1))
                     except OSError:
                         already_sorted = False
-                    if already_sorted:
-                        continue
             elif by_owner:
                 # Destination is <owner>/<name> (plus an optional
                 # <ext> level with --by-extension). Only a file
@@ -1069,43 +1216,51 @@ def collect_files(
                 # file anyway — plan_moves() warns and skips it.
                 if len(rel_parts) >= 2:
                     try:
-                        already_sorted = rel_parts[0] == owner_folder(entry)
+                        already_sorted = (
+                            rel_parts[0] == owner_folder(entry)
+                            and extension_level_ok(1))
                     except OSError:
                         already_sorted = False
-                    if already_sorted:
-                        continue
             elif by_type_date:
                 # Destination is <category>/YYYY/MM/<name> (plus an
-                # optional <ext> level with --by-extension, which
-                # still starts with those three components). Only a
+                # optional <ext> level with --by-extension). Only a
                 # file already under its OWN category and a YYYY/MM
                 # pair is sorted; images/photo.jpg (no date level)
                 # and docs/2024/03/photo.jpg (wrong category) are
                 # collected and re-filed.
-                if (
+                already_sorted = (
                     len(rel_parts) >= 4
                     and rel_parts[0] == category_for(entry)
                     and is_date_folder_name(rel_parts[1], rel_parts[2])
-                ):
-                    continue
+                    and extension_level_ok(3)
+                )
             elif by_size:
                 # In --by-size mode the destination is one level deep
                 # (tiny/small/medium/large), so a file already there
                 # has a bucket folder as its first component.
-                if len(rel_parts) >= 2 and rel_parts[0] in SIZE_BUCKET_NAMES:
-                    continue
+                already_sorted = (
+                    len(rel_parts) >= 2
+                    and rel_parts[0] in SIZE_BUCKET_NAMES
+                    and extension_level_ok(1)
+                )
             elif not by_date:
-                if len(rel_parts) >= 2 and rel_parts[0] in category_names:
-                    continue
+                already_sorted = (
+                    len(rel_parts) >= 2
+                    and rel_parts[0] in category_names
+                    and extension_level_ok(1)
+                )
             else:
                 # In --by-date mode the destination is two levels deep
                 # (YYYY/MM), so a file already there has a year folder as
                 # its first component and a month folder as its second.
-                if (
+                already_sorted = (
                     len(rel_parts) >= 3
                     and is_date_folder_name(rel_parts[0], rel_parts[1])
-                ):
-                    continue
+                    and extension_level_ok(2)
+                )
+            if already_sorted:
+                record_skip(entry, "already-sorted")
+                continue
         files.append(entry)
 
     if skipped_symlinks:
@@ -1176,6 +1331,109 @@ def print_report_only(folder: Path, moves: list[tuple[Path, Path]]) -> None:
         total_size += size
     print(f"\nTotal: {total_count} file(s), {format_size(total_size)} "
           f"in {len(rows)} destination folder(s).")
+
+
+def _relative_posix(path: Path, folder: Path) -> str:
+    """``path`` relative to ``folder`` in posix form, for reports."""
+    try:
+        return path.relative_to(folder).as_posix()
+    except ValueError:
+        return str(path)
+
+
+def _move_dicts(
+    moves: list[tuple[Path, Path]], folder: Path
+) -> list[dict[str, str]]:
+    return [
+        {
+            "source": _relative_posix(src, folder),
+            "destination": _relative_posix(dest, folder),
+        }
+        for src, dest in moves
+    ]
+
+
+def build_json_report(
+    *,
+    folder: Path,
+    mode: str,
+    action: str,
+    sort: str,
+    options: dict,
+    planned: list[tuple[Path, Path]],
+    moved: list[tuple[Path, Path]],
+    copied: list[tuple[Path, Path]],
+    skipped: list[dict],
+    renamed: list[tuple[Path, Path]],
+    failed: list[dict],
+    destinations: list[tuple[str, int, int]],
+    removed_directories: list[Path],
+    would_remove_directories: list[Path],
+    undo_log: str | None,
+    undo_log_error: str | None = None,
+) -> dict:
+    """The --report-json document for one organize run.
+
+    ``mode`` is "dry-run", "apply" or "report-only"; ``action`` is
+    "move" or "copy". ``planned`` is every move/copy the plan made,
+    ``moved``/``copied`` the ones that actually happened (empty in
+    dry-run and report-only), ``renamed`` the collision renames
+    among the planned (dry-run/report-only) or successful (apply)
+    moves, ``skipped`` the per-file skip events recorded during
+    collection and planning (each with a "reason"), and ``failed``
+    the moves/copies that were attempted and failed, with the
+    error. Paths are relative to ``folder``, posix form. The
+    document is plain JSON data; print_json_report serializes it.
+    """
+    report: dict[str, object] = {
+        "version": __version__,
+        "folder": str(folder.resolve()),
+        "mode": mode,
+        "action": action,
+        "sort": sort,
+        "options": options,
+        "counts": {
+            "planned": len(planned),
+            "moved": len(moved),
+            "copied": len(copied),
+            "skipped": len(skipped),
+            "renamed": len(renamed),
+            "failed": len(failed),
+        },
+        "planned": _move_dicts(planned, folder),
+        "moved": _move_dicts(moved, folder),
+        "copied": _move_dicts(copied, folder),
+        "renamed": _move_dicts(renamed, folder),
+        "skipped": skipped,
+        "failed": failed,
+        "destinations": [
+            {"folder": label, "files": count, "bytes": size}
+            for label, count, size in destinations
+        ],
+        "removed_directories": [
+            _relative_posix(d, folder)
+            for d in sorted(removed_directories)
+        ],
+        "would_remove_directories": [
+            _relative_posix(d, folder)
+            for d in sorted(would_remove_directories)
+        ],
+        "undo_log": undo_log,
+    }
+    if undo_log_error is not None:
+        report["undo_log_error"] = undo_log_error
+    return report
+
+
+def print_json_report(report: dict) -> None:
+    """Print the --report-json document: stdout is only this JSON.
+
+    json.dumps escapes quotes, newlines and non-ASCII (including
+    surrogateescape characters from non-UTF-8 file names), so the
+    output is valid JSON whatever the file names contain, and
+    json.loads recovers the exact names.
+    """
+    print(json.dumps(report, indent=2))
 
 
 def files_identical(a: Path, b: Path) -> bool:
@@ -1272,7 +1530,8 @@ def plan_moves(
     by_type_date: bool = False, by_owner: bool = False,
     by_permission: bool = False, by_mime: bool = False,
     rename_pattern: str | None = None, copy: bool = False,
-    dedupe_names: bool = False,
+    dedupe_names: bool = False, by_content_hash: bool = False,
+    events: list[dict] | None = None,
 ) -> tuple[list[tuple[Path, Path]], list[tuple[Path, Path]]]:
     """Map each source file to its destination, applying the no-overwrite rule.
 
@@ -1303,6 +1562,10 @@ def plan_moves(
     content is skipped with a note instead of creating another
     suffixed duplicate; the source is left where it is and is not
     in the returned moves (see identical_destination).
+    --by-content-hash mode: <folder>/<prefix>/<name>, where <prefix>
+    is the first two hex characters of the file's SHA-256 (see
+    content_hash_prefix). An empty file, or one whose contents
+    cannot be read, is skipped with a warning.
     --flatten mode: <folder>/<name> — every file goes to the top level.
     --by-extension adds one level inside the destination folder:
     <folder>/<category>/<ext>/<name> (or <folder>/YYYY/MM/<ext>/<name>
@@ -1323,6 +1586,11 @@ def plan_moves(
     before anything moves. With ``copy=True`` a file whose intended
     destination already holds an identical copy is skipped with a
     note (see files_identical), so re-running --copy is a no-op.
+    When ``events`` is a list (--report-json), every file skipped
+    here is recorded there as {"source", "reason", ...} and the
+    dedupe/copy skip notes are recorded instead of printed, so
+    stdout stays a single JSON document; warnings still go to
+    stderr either way.
     """
     moves: list[tuple[Path, Path]] = []
     collision_renames: list[tuple[Path, Path]] = []
@@ -1340,6 +1608,21 @@ def plan_moves(
         rename_pattern_fields(rename_pattern) if rename_pattern is not None else []
     )
     needs_date = "date" in pattern_fields
+
+    def record_skip(src: Path, reason: str,
+                    detail: str | None = None,
+                    existing: Path | None = None) -> None:
+        if events is not None:
+            event: dict[str, str] = {
+                "source": _relative_posix(src, folder),
+                "reason": reason,
+            }
+            if detail is not None:
+                event["detail"] = detail
+            if existing is not None:
+                event["existing"] = _relative_posix(existing, folder)
+            events.append(event)
+
     for src in files:
         if flatten:
             dest_dir = folder
@@ -1352,6 +1635,7 @@ def plan_moves(
                     f"could not read modification time: {exc}",
                     file=sys.stderr,
                 )
+                record_skip(src, "unreadable-mtime", str(exc))
                 continue
             dest_dir = folder / category_for(src) / year / month
         elif by_date:
@@ -1363,6 +1647,7 @@ def plan_moves(
                     f"could not read modification time: {exc}",
                     file=sys.stderr,
                 )
+                record_skip(src, "unreadable-mtime", str(exc))
                 continue
             dest_dir = folder / year / month
         elif by_size:
@@ -1374,6 +1659,7 @@ def plan_moves(
                     f"could not read file size: {exc}",
                     file=sys.stderr,
                 )
+                record_skip(src, "unreadable-size", str(exc))
                 continue
             dest_dir = folder / bucket
         elif by_owner:
@@ -1385,6 +1671,7 @@ def plan_moves(
                     f"could not read file owner: {exc}",
                     file=sys.stderr,
                 )
+                record_skip(src, "unreadable-owner", str(exc))
                 continue
             dest_dir = folder / owner
         elif by_permission:
@@ -1396,11 +1683,32 @@ def plan_moves(
                     f"could not read file permissions: {exc}",
                     file=sys.stderr,
                 )
+                record_skip(src, "unreadable-permission", str(exc))
                 continue
             dest_dir = folder / perm_class
         elif by_mime:
             mime_main, mime_sub = mime_folder_parts(src)
             dest_dir = folder / mime_main / mime_sub
+        elif by_content_hash:
+            try:
+                prefix = content_hash_prefix(src)
+            except OSError as exc:
+                print(
+                    f"  warning: skipping {src.name} — "
+                    f"could not read file contents: {exc}",
+                    file=sys.stderr,
+                )
+                record_skip(src, "unreadable-content", str(exc))
+                continue
+            if prefix is None:
+                print(
+                    f"  warning: skipping {src.name} — "
+                    f"empty file, nothing to hash",
+                    file=sys.stderr,
+                )
+                record_skip(src, "empty-file")
+                continue
+            dest_dir = folder / prefix
         else:
             dest_dir = folder / category_for(src)
         if by_extension and not flatten:
@@ -1421,6 +1729,7 @@ def plan_moves(
                         file=sys.stderr,
                     )
                     counters[dest_dir] -= 1
+                    record_skip(src, "unreadable-mtime", str(exc))
                     continue
             new_name = apply_rename_pattern(
                 rename_pattern, src, counters[dest_dir], date_str
@@ -1435,10 +1744,13 @@ def plan_moves(
             duplicate = identical_destination(
                 src, intended, claimed_by, sibling_cache[dest_dir])
             if duplicate is not None:
-                print(f"  note: skipping {src.relative_to(folder)} — "
-                      f"an identical duplicate already exists at "
-                      f"{duplicate.relative_to(folder)} "
-                      f"(--dedupe-names); source left where it is")
+                record_skip(src, "identical-duplicate",
+                            existing=duplicate)
+                if events is None:
+                    print(f"  note: skipping {src.relative_to(folder)} — "
+                          f"an identical duplicate already exists at "
+                          f"{duplicate.relative_to(folder)} "
+                          f"(--dedupe-names); source left where it is")
                 continue
         if copy and (
             files_identical(src, intended)
@@ -1449,8 +1761,10 @@ def plan_moves(
             # claimed it). Copying again would only create a suffixed
             # duplicate, so skip — the original stays, the existing
             # copy stays, and nothing is recorded in the undo log.
-            print(f"  note: skipping {src.name} — an identical copy "
-                  f"already exists at {intended.relative_to(folder)}")
+            record_skip(src, "identical-copy", existing=intended)
+            if events is None:
+                print(f"  note: skipping {src.name} — an identical copy "
+                      f"already exists at {intended.relative_to(folder)}")
             continue
         dest = unique_destination(intended, taken=claimed)
         if dest != intended:
@@ -1863,9 +2177,13 @@ def main(argv: list[str] | None = None) -> int:
             "(private/executable/read-only/writable); "
             "or, with --by-mime, by MIME type "
             "(image/jpeg, text/plain, ...); "
+            "or, with --by-content-hash, by the first two hex "
+            "characters of the file's SHA-256; "
             "or, with --flatten, pull files out of subfolders to the "
             "top level). With --report-only, print counts/sizes per "
-            "destination folder and move nothing. "
+            "destination folder and move nothing. With "
+            "--report-json, print the run report as one JSON "
+            "document on stdout instead of human text. "
             "With --rename-pattern, rename each file while "
             "it is organized ({name}, {ext}, {date}, {counter}). "
             "Dry-run by default; use --apply to actually move files."
@@ -1973,6 +2291,19 @@ def main(argv: list[str] | None = None) -> int:
              "--by-permission or --flatten",
     )
     parser.add_argument(
+        "--by-content-hash",
+        action="store_true",
+        help="sort by file contents into <prefix>/ folders, where "
+             "<prefix> is the first two hex characters of the "
+             "file's SHA-256 (e.g. 2c/); identical contents land "
+             "together; empty files and files whose contents "
+             "cannot be read are skipped with a warning; composes "
+             "with --by-extension (<prefix>/<ext>/), --recursive, "
+             "--copy and the filters; cannot be combined with "
+             "--by-date, --by-type-date, --by-size, --by-owner, "
+             "--by-permission, --by-mime or --flatten",
+    )
+    parser.add_argument(
         "--dedupe-names",
         action="store_true",
         help="when a destination name (or a numeric-suffix variant "
@@ -2008,6 +2339,17 @@ def main(argv: list[str] | None = None) -> int:
              "destination folder under the chosen sort mode and "
              "filters; moves and copies nothing and writes no undo "
              "log; cannot be combined with --apply, --copy or --undo",
+    )
+    parser.add_argument(
+        "--report-json",
+        action="store_true",
+        help="print the run report as exactly one JSON document "
+             "on stdout (mode, action, sort, options, counts, "
+             "planned/moved/copied/renamed/skipped/failed lists, "
+             "destination totals, undo-log path) instead of human "
+             "text; warnings still go to stderr; composes with "
+             "dry-run, --apply, --copy, --report-only and every "
+             "sort mode; cannot be combined with --undo or --watch",
     )
     parser.add_argument(
         "--by-extension",
@@ -2103,6 +2445,12 @@ def main(argv: list[str] | None = None) -> int:
                   "(--undo reverses one logged run; stop the watch "
                   "first, then --undo)", file=sys.stderr)
             return 2
+        if args.report_json:
+            print("error: --watch and --report-json cannot be combined "
+                  "(each poll would print another JSON document, so "
+                  "stdout would not be one valid document)",
+                  file=sys.stderr)
+            return 2
         if args.report_only:
             print("error: --watch and --report-only cannot be combined "
                   "(--report-only prints one summary and moves "
@@ -2122,6 +2470,11 @@ def main(argv: list[str] | None = None) -> int:
     if args.undo:
         if args.apply:
             print("error: --undo and --apply cannot be combined", file=sys.stderr)
+            return 2
+        if args.report_json:
+            print("error: --undo and --report-json cannot be combined "
+                  "(--report-json reports an organize run; it does "
+                  "not undo one)", file=sys.stderr)
             return 2
         if args.report_only:
             print("error: --undo and --report-only cannot be combined "
@@ -2247,12 +2600,30 @@ def main(argv: list[str] | None = None) -> int:
               "(--flatten pulls files to the top level, leaving no "
               "folder to subdivide by extension)", file=sys.stderr)
         return 2
-    if args.by_mime:
+    for flag, chosen in (
+        ("--by-date", args.by_date),
+        ("--by-type-date", args.by_type_date),
+        ("--by-size", args.by_size),
+        ("--by-owner", args.by_owner),
+        ("--by-permission", args.by_permission),
+        ("--by-mime", args.by_mime),
+        ("--flatten", args.flatten),
+    ):
+        if args.by_content_hash and chosen:
+            print(f"error: --by-content-hash and {flag} cannot be "
+                  f"combined (both choose how files are sorted)"
+                  if flag != "--flatten" else
+                  "error: --by-content-hash and --flatten cannot be "
+                  "combined (--flatten pulls files to the top level, "
+                  "leaving no hash folder to sort into)",
+                  file=sys.stderr)
+            return 2
+    if args.by_mime and not args.report_json:
         print("Sort by MIME type: <type>/<subtype>/ folders "
               "(image/jpeg/, text/plain/, ...; unknown/unknown/ "
               "when the extension has no known type).")
 
-    if args.dedupe_names:
+    if args.dedupe_names and not args.report_json:
         print("Dedupe names: a file whose destination name already "
               "holds byte-identical content is skipped instead of "
               "creating a suffixed duplicate.")
@@ -2290,7 +2661,61 @@ def _organize_once(
 
     ``quiet_empty`` (--watch polls) suppresses the "Nothing to
     organize" line so an idle watch does not spam it every poll.
+    With --report-json, stdout is exactly one JSON document (see
+    build_json_report): every human header/note below is suppressed
+    and skip events are recorded instead of printed.
     """
+    report_json = args.report_json
+    events: list[dict] | None = [] if report_json else None
+    if args.flatten:
+        sort = "flatten"
+    elif args.by_content_hash:
+        sort = "by-content-hash"
+    elif args.by_mime:
+        sort = "by-mime"
+    elif args.by_permission:
+        sort = "by-permission"
+    elif args.by_owner:
+        sort = "by-owner"
+    elif args.by_type_date:
+        sort = "by-type-date"
+    elif args.by_size:
+        sort = "by-size"
+    elif args.by_date:
+        sort = "by-date"
+    else:
+        sort = "category"
+    options = {
+        "by_extension": args.by_extension,
+        "recursive": args.recursive,
+        "flatten": args.flatten,
+        "copy": args.copy,
+        "dedupe_names": args.dedupe_names,
+        "only_images": args.only_images,
+        "only_docs": args.only_docs,
+        "exclude": list(args.exclude or []),
+        "min_size": min_size,
+        "max_depth": args.max_depth,
+        "rename_pattern": args.rename_pattern,
+    }
+
+    def emit_json(mode: str, planned, moved_moves, copied_moves,
+                  renamed, failed, destinations, removed_dirs,
+                  would_remove_dirs, undo_log,
+                  undo_log_error=None) -> None:
+        print_json_report(build_json_report(
+            folder=folder, mode=mode,
+            action="copy" if args.copy else "move",
+            sort=sort, options=options, planned=planned,
+            moved=moved_moves, copied=copied_moves,
+            skipped=events if events is not None else [],
+            renamed=renamed, failed=failed,
+            destinations=destinations,
+            removed_directories=removed_dirs,
+            would_remove_directories=would_remove_dirs,
+            undo_log=undo_log, undo_log_error=undo_log_error,
+        ))
+
     only_extensions = allowed_extensions(args.only_images, args.only_docs)
     files = collect_files(
         folder,
@@ -2307,8 +2732,17 @@ def _organize_once(
         by_owner=args.by_owner,
         by_permission=args.by_permission,
         by_mime=args.by_mime,
+        by_extension=args.by_extension,
+        by_content_hash=args.by_content_hash,
+        events=events,
     )
     if not files:
+        if report_json:
+            emit_json(
+                "report-only" if args.report_only
+                else "apply" if args.apply else "dry-run",
+                [], [], [], [], [], [], [], [], None)
+            return 0
         if args.report_only:
             print_report_only(folder, [])
             return 0
@@ -2319,47 +2753,52 @@ def _organize_once(
                 print(f"Nothing to organize in {folder}")
         return 0
 
-    if args.max_depth is not None:
+    if args.max_depth is not None and not report_json:
         print(f"Max depth: {args.max_depth} (depth 1 = files directly "
               f"in the folder; deeper files are left alone).")
 
-    if args.exclude:
+    if args.exclude and not report_json:
         print(f"Excluding files matching: {', '.join(args.exclude)}")
 
-    if args.copy:
+    if args.copy and not report_json:
         print("Copy mode: files will be copied, originals stay where they are.")
 
-    if args.flatten:
+    if args.flatten and not report_json:
         print("Flatten: files in subfolders will be moved to the top level.")
 
-    if args.by_extension:
+    if args.by_extension and not report_json:
         print("Sort by extension: each destination folder gets one "
               "subfolder per extension.")
 
-    if args.by_type_date:
+    if args.by_type_date and not report_json:
         print("Sort by type, then date: <category>/YYYY/MM/ folders "
               "(category first, then year/month of modification date).")
 
-    if args.by_size:
+    if args.by_size and not report_json:
         print("Sort by size: tiny/ (<100 KiB), small/ (<1 MiB), "
               "medium/ (<10 MiB), large/ (10 MiB and up).")
 
-    if args.by_owner:
+    if args.by_owner and not report_json:
         print("Sort by owner: one folder per file owner "
               "(username, else numeric uid).")
 
-    if args.by_permission:
+    if args.by_permission and not report_json:
         print("Sort by permission: private/ (no group/other "
               "permission), executable/ (any execute bit), "
               "read-only/ (no write bit), writable/ (everything "
               "else), checked in that order.")
 
-    if args.rename_pattern is not None:
+    if args.by_content_hash and not report_json:
+        print("Sort by content hash: <prefix>/ folders, where "
+              "<prefix> is the first two hex characters of each "
+              "file's SHA-256; empty files are skipped.")
+
+    if args.rename_pattern is not None and not report_json:
         print(f"Rename pattern: {args.rename_pattern} "
               "({name}=stem, {ext}=suffix, {date}=mtime YYYY-MM-DD, "
               "{counter}=1-based per destination folder)")
 
-    if only_extensions is not None:
+    if only_extensions is not None and not report_json:
         kinds = " and ".join(
             name
             for name, flag in (("images", args.only_images), ("docs", args.only_docs))
@@ -2367,7 +2806,7 @@ def _organize_once(
         )
         print(f"Filter: only {kinds} files will be organized.")
 
-    if min_size is not None:
+    if min_size is not None and not report_json:
         print(f"Minimum size: {format_size(min_size)} — files smaller "
               f"than this are left alone.")
 
@@ -2384,15 +2823,31 @@ def _organize_once(
             rename_pattern=args.rename_pattern,
             copy=args.copy,
             dedupe_names=args.dedupe_names,
+            by_content_hash=args.by_content_hash,
+            events=events,
         )
     except ValueError as exc:
         # --rename-pattern produced an empty file name for some file.
         print(f"error: {exc}", file=sys.stderr)
         return 2
 
+    # Destination totals for --report-json, computed while the
+    # sources still sit where the plan found them (after an --apply
+    # move, stat()ing a source path would miss the moved file).
+    destinations = report_rows(folder, moves) if report_json else []
+
     if args.report_only:
         # Summary only: no moves, no copies, no undo log — regardless
         # of collisions or blockers the plan noticed.
+        if report_json:
+            emit_json(
+                "report-only", moves, [], [], collision_renames, [],
+                destinations, [],
+                dirs_emptied_by_moves(
+                    folder, [src for src, _ in moves])
+                if args.flatten else [],
+                None)
+            return 0
         print_report_only(folder, moves)
         return 0
 
@@ -2470,6 +2925,15 @@ def _organize_once(
 
     verb = "copied" if args.copy else "moved"
     if not args.apply:
+        if report_json:
+            emit_json(
+                "dry-run", moves, [], [], collision_renames, [],
+                destinations, [],
+                dirs_emptied_by_moves(
+                    folder, [src for src, _ in moves])
+                if args.flatten else [],
+                None)
+            return 0
         print(f"DRY RUN — no files will be {verb}. Use --apply to "
               f"{'copy' if args.copy else 'move'} them.")
         for src, dest in moves:
@@ -2510,6 +2974,7 @@ def _organize_once(
 
     moved = 0
     successful: list[tuple[Path, Path]] = []
+    failed: list[dict] = []
     for src, dest in moves:
         actual_src = staged.get(src, src)
         # NOTE: mkdir is inside the try on purpose. A regular file in the
@@ -2530,6 +2995,11 @@ def _organize_once(
         except OSError as exc:
             print(f"error: could not {'copy' if args.copy else 'move'} "
                   f"{src} -> {dest}: {exc}", file=sys.stderr)
+            failed.append({
+                "source": _relative_posix(src, folder),
+                "destination": _relative_posix(dest, folder),
+                "error": str(exc),
+            })
             if src in staged:
                 # Put a staged blocker back where it came from when
                 # that name is still free; if its destination folder
@@ -2551,7 +3021,9 @@ def _organize_once(
                           file=sys.stderr)
             continue
         staged.pop(src, None)
-        print(f"  {src.relative_to(folder)}  ->  {dest.relative_to(folder)}")
+        if not report_json:
+            print(f"  {src.relative_to(folder)}  ->  "
+                  f"{dest.relative_to(folder)}")
         moved += 1
         successful.append((src, dest))
 
@@ -2565,6 +3037,8 @@ def _organize_once(
     else:
         removed_dirs = []
 
+    undo_log_written: str | None = None
+    undo_log_error: str | None = None
     if successful:
         try:
             write_undo_log(
@@ -2573,17 +3047,29 @@ def _organize_once(
             )
         except OSError as exc:
             print(f"warning: could not write undo log {log_path}: {exc}", file=sys.stderr)
+            undo_log_error = str(exc)
         else:
-            print(f"Undo log written to {log_path}")
+            undo_log_written = str(log_path)
+            if not report_json:
+                print(f"Undo log written to {log_path}")
 
-    print(f"\n{moved} of {len(moves)} file(s) {verb}.")
     # Only collision renames among the moves that actually happened
     # are reported — a --rename-pattern rename on its own is not a
     # collision, even though it changes the file name.
     moved_set = set(successful)
-    print_rename_report(
-        [move for move in collision_renames if move in moved_set], folder
-    )
+    successful_renames = [
+        move for move in collision_renames if move in moved_set
+    ]
+    if report_json:
+        emit_json(
+            "apply", moves,
+            [] if args.copy else successful,
+            successful if args.copy else [],
+            successful_renames, failed, destinations,
+            removed_dirs, [], undo_log_written, undo_log_error)
+        return 0 if moved == len(moves) else 1
+    print(f"\n{moved} of {len(moves)} file(s) {verb}.")
+    print_rename_report(successful_renames, folder)
     if args.flatten:
         print_empty_dirs_report(removed_dirs, folder)
     return 0 if moved == len(moves) else 1
